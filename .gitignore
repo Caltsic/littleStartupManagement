@@ -1,0 +1,13 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+target/
+
+# Tauri generated & large downloaded sidecars
+src-tauri/binaries/*.exe
+src-tauri/gen/
+
+# Logs & OS files
+.DS_Store
+*.log
+app-icon.png

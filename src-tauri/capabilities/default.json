@@ -1,0 +1,39 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capabilities for StartupCleaner main window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    {
+      "identifier": "shell:allow-execute",
+      "allow": [
+        {
+          "name": "binaries/autorunsc",
+          "sidecar": true,
+          "args": true
+        },
+        {
+          "name": "binaries/CleanerGuard",
+          "sidecar": true,
+          "args": true
+        }
+      ]
+    },
+    {
+      "identifier": "shell:allow-spawn",
+      "allow": [
+        {
+          "name": "binaries/autorunsc",
+          "sidecar": true,
+          "args": true
+        },
+        {
+          "name": "binaries/CleanerGuard",
+          "sidecar": true,
+          "args": true
+        }
+      ]
+    }
+  ]
+}
