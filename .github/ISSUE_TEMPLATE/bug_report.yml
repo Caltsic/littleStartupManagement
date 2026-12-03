@@ -1,0 +1,43 @@
+name: 问题反馈 / Bug Report
+description: 反馈扫描异常、禁用/恢复失败或界面问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽可能提供以下环境信息，便于快速定位问题。
+  - type: input
+    id: app-version
+    attributes:
+      label: StartupCleaner 版本
+      placeholder: 例如 v0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os-version
+    attributes:
+      label: Windows 版本
+      options:
+        - Windows 11 (24H2 / 23H2 / 22H2)
+        - Windows 10 (22H2 / LTSC)
+        - Windows ARM64
+        - 其他
+    validations:
+      required: true
+  - type: dropdown
+    id: privilege
+    attributes:
+      label: 运行权限
+      options:
+        - 标准用户权限
+        - 管理员权限 (UAC 已提权)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: 请描述发生错误的操作步骤、报错提示信息或异常启动项类别...
+    validations:
+      required: true
