@@ -1,37 +1,37 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
   AppWindow,
   ArrowUpDown,
   Building2,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
-  Filter,
-  HardDrive,
   History,
-  Layers,
-  LayoutGrid,
-  List,
+  LayoutPanelLeft,
   Loader2,
   Moon,
+  Play,
   Power,
   RefreshCw,
+  RotateCcw,
   Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Sun,
+  Trash2,
 } from "lucide-react";
-import { GuardModal } from "./components/GuardModal";
 import {
   getDisplayTitle,
   getInitialBucket,
-  StartupItemView,
+  StartupRow,
 } from "./components/StartupCard";
-import { UndoDrawer } from "./components/UndoDrawer";
+import { TrayView } from "./components/TrayView";
 import type {
   BackupRecord,
   BlacklistEntry,
@@ -40,26 +40,17 @@ import type {
   GuardStatus,
   ScanMode,
   ScanSummary,
-  StartupCategory,
   StartupItem,
+  TrayAppItem,
 } from "./types/startup";
 
-type ViewScope = "apps" | "processes" | "all";
-type CategoryFilter = "all" | StartupCategory;
-type StatusFilter = "all" | "enabled" | "disabled" | "blacklisted";
-type TriageFilter =
-  | "all"
-  | "recommend_disable"
-  | "orphaned"
-  | "updater_telemetry"
-  | "keep";
+type NavSection = "tray" | "triage" | "apps" | "processes" | "guard" | "undo";
 type SortMode =
   | "advice"
   | "name_asc"
   | "name_desc"
   | "publisher_asc"
   | "enabled_first";
-type ViewMode = "list" | "card";
 
 const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
 const INITIAL_BUCKETS = ["all", ...ALPHABET, "中文", "#"];
@@ -71,36 +62,46 @@ const ADVICE_RANK: Record<CleanupAdvice, number> = {
   keep_recommended: 3,
 };
 
+function formatTime(unixSecs: number): string {
+  if (!unixSecs) return "刚刚";
+  return new Date(unixSecs * 1000).toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() =>
     typeof window !== "undefined" &&
     window.matchMedia("(prefers-color-scheme: dark)").matches,
   );
+  const [nav, setNav] = useState<NavSection>("tray");
   const [scanMode, setScanMode] = useState<ScanMode>("fast");
-  const [viewScope, setViewScope] = useState<ViewScope>("apps");
-  const [triageFilter, setTriageFilter] = useState<TriageFilter>("all");
-  const [sortBy, setSortBy] = useState<SortMode>("advice");
+
+  const [hideSystemMicrosoft, setHideSystemMicrosoft] = useState<boolean>(true);
+  const [hideDrivers, setHideDrivers] = useState<boolean>(true);
   const [groupByVendor, setGroupByVendor] = useState<boolean>(false);
+  const [showAlphaBar, setShowAlphaBar] = useState<boolean>(false);
   const [collapsedVendors, setCollapsedVendors] = useState<Record<string, boolean>>({});
   const [letterFilter, setLetterFilter] = useState<string>("all");
-
-  const [hideMicrosoft, setHideMicrosoft] = useState<boolean>(true);
-  const [hideDrivers, setHideDrivers] = useState<boolean>(true);
-  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
-  const [viewMode, setViewMode] = useState<ViewMode>("list");
+  const [sortBy, setSortBy] = useState<SortMode>("advice");
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [filterOpen, setFilterOpen] = useState<boolean>(false);
 
   const [scanning, setScanning] = useState<boolean>(false);
+  const [refreshingTray, setRefreshingTray] = useState<boolean>(false);
   const [summary, setSummary] = useState<ScanSummary | null>(null);
+  const [trayApps, setTrayApps] = useState<TrayAppItem[]>([]);
   const [busyItemIds, setBusyItemIds] = useState<Record<string, boolean>>({});
+  const [busyTrayPaths, setBusyTrayPaths] = useState<Record<string, boolean>>({});
   const [isElevated, setIsElevated] = useState<boolean>(false);
 
-  const [undoOpen, setUndoOpen] = useState<boolean>(false);
   const [undoHistory, setUndoHistory] = useState<BackupRecord[]>([]);
   const [busyUndoId, setBusyUndoId] = useState<string | null>(null);
 
-  const [guardOpen, setGuardOpen] = useState<boolean>(false);
   const [guardStatus, setGuardStatus] = useState<GuardStatus | null>(null);
   const [blacklist, setBlacklist] = useState<BlacklistEntry[]>([]);
   const [busyGuardTask, setBusyGuardTask] = useState<boolean>(false);
@@ -110,6 +111,7 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [needsElevationPrompt, setNeedsElevationPrompt] = useState<boolean>(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const autoScannedRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
@@ -138,15 +140,11 @@ export default function App() {
       setBlacklist(bl);
       setGuardStatus(guard);
     } catch {
-      // Ignore initial load error if running pure browser preview
+      // Ignore outside Tauri runtime
     }
   }, []);
 
-  useEffect(() => {
-    refreshMetadata();
-  }, [refreshMetadata]);
-
-  function handleBackendError(err: unknown) {
+  const handleBackendError = useCallback((err: unknown) => {
     const raw = typeof err === "string" ? err : String(err);
     if (raw.includes("ACCESS_DENIED")) {
       setNeedsElevationPrompt(true);
@@ -155,23 +153,67 @@ export default function App() {
       setNeedsElevationPrompt(false);
       setErrorMsg(raw);
     }
-  }
+  }, []);
 
-  async function handleScan(modeOverride?: ScanMode) {
-    const activeMode = modeOverride ?? scanMode;
-    setScanning(true);
-    setErrorMsg(null);
-    setNeedsElevationPrompt(false);
+  const handleScan = useCallback(
+    async (modeOverride?: ScanMode) => {
+      const activeMode = modeOverride ?? scanMode;
+      setScanning(true);
+      setErrorMsg(null);
+      setNeedsElevationPrompt(false);
+      try {
+        const result = await invoke<ScanSummary>("scan_startup_items", {
+          mode: activeMode,
+        });
+        setSummary(result);
+        setTrayApps(result.trayApps ?? []);
+        await refreshMetadata();
+      } catch (err) {
+        handleBackendError(err);
+      } finally {
+        setScanning(false);
+      }
+    },
+    [scanMode, refreshMetadata, handleBackendError],
+  );
+
+  useEffect(() => {
+    refreshMetadata();
+    if (!autoScannedRef.current) {
+      autoScannedRef.current = true;
+      handleScan("fast");
+    }
+  }, [refreshMetadata, handleScan]);
+
+  async function handleRefreshTray() {
+    setRefreshingTray(true);
     try {
-      const result = await invoke<ScanSummary>("scan_startup_items", {
-        mode: activeMode,
+      const next = await invoke<TrayAppItem[]>("get_live_tray_apps", {
+        startupItems: summary?.items ?? null,
       });
-      setSummary(result);
-      await refreshMetadata();
+      setTrayApps(next);
+      showToast(`已刷新当前托盘，检测到 ${next.length} 个运行中托盘应用`);
     } catch (err) {
       handleBackendError(err);
     } finally {
-      setScanning(false);
+      setRefreshingTray(false);
+    }
+  }
+
+  async function handleTerminateTray(tray: TrayAppItem) {
+    setBusyTrayPaths((prev) => ({ ...prev, [tray.exePath]: true }));
+    setErrorMsg(null);
+    setNeedsElevationPrompt(false);
+    try {
+      const count = await invoke<number>("terminate_tray_process", {
+        exePath: tray.exePath,
+      });
+      setTrayApps((prev) => prev.filter((t) => t.id !== tray.id));
+      showToast(`已退出托盘应用「${tray.displayName}」（结束 ${count} 个进程）`);
+    } catch (err) {
+      handleBackendError(err);
+    } finally {
+      setBusyTrayPaths((prev) => ({ ...prev, [tray.exePath]: false }));
     }
   }
 
@@ -201,7 +243,7 @@ export default function App() {
       setUndoHistory(history);
       showToast(
         targetEnable
-          ? `已恢复启用「${getDisplayTitle(item)}」`
+          ? `已恢复开机自启「${getDisplayTitle(item)}」`
           : `已无损禁用「${getDisplayTitle(item)}」（状态已备份）`,
       );
     } catch (err) {
@@ -281,6 +323,7 @@ export default function App() {
           publisher: entry.publisher,
           signer: "",
           isVerifiedMicrosoft: false,
+          isSystemMicrosoft: false,
           fileMissing: false,
           imagePath: entry.imagePath,
           launchString: "",
@@ -407,119 +450,53 @@ export default function App() {
     }
   }
 
-  // 1. Global noise filters (Microsoft + Kernel Drivers)
+  // Noise-filtered pool (Microsoft OS system components + kernel drivers)
   const cleanItems = useMemo<StartupItem[]>(() => {
     if (!summary) return [];
     return summary.items.filter((item) => {
       if (hideDrivers && item.category === "driver") return false;
-      if (hideMicrosoft && item.isVerifiedMicrosoft) return false;
+      if (hideSystemMicrosoft && item.isSystemMicrosoft) return false;
       return true;
     });
-  }, [summary, hideMicrosoft, hideDrivers]);
+  }, [summary, hideSystemMicrosoft, hideDrivers]);
 
-  // Scope counts (Apps vs Background Processes vs All)
-  const scopeCounts = useMemo(() => {
-    let apps = 0;
-    let processes = 0;
-    for (const item of cleanItems) {
-      if (item.itemGroup === "app") apps += 1;
-      else processes += 1;
-    }
+  // Section counts
+  const navCounts = useMemo(() => {
+    const triage = cleanItems.filter(
+      (i) =>
+        i.enabled &&
+        i.canDisable &&
+        (i.advice === "disable_orphaned" || i.advice === "disable_recommended"),
+    ).length;
+    const apps = cleanItems.filter((i) => i.itemGroup === "app").length;
+    const processes = cleanItems.filter((i) => i.itemGroup === "process").length;
     return {
+      tray: trayApps.length,
+      triage,
       apps,
       processes,
-      all: cleanItems.length,
+      guard: blacklist.length,
+      undo: undoHistory.filter((r) => !r.reverted).length,
     };
-  }, [cleanItems]);
+  }, [cleanItems, trayApps.length, blacklist.length, undoHistory]);
 
-  // 2. Scope-filtered items (Apps / Processes / All)
-  const scopedItems = useMemo(() => {
-    if (viewScope === "apps") {
-      return cleanItems.filter((i) => i.itemGroup === "app");
-    }
-    if (viewScope === "processes") {
-      return cleanItems.filter((i) => i.itemGroup === "process");
-    }
-    return cleanItems;
-  }, [cleanItems, viewScope]);
-
-  // Triage counts inside current scope
-  const triageCounts = useMemo(() => {
-    let recommendDisable = 0;
-    let orphaned = 0;
-    let updaterTelemetry = 0;
-    let keep = 0;
-    for (const item of scopedItems) {
-      if (item.fileMissing) orphaned += 1;
-      if (
-        item.advice === "disable_orphaned" ||
-        item.advice === "disable_recommended"
-      ) {
-        recommendDisable += 1;
-      }
-      if (
-        item.tags.includes("自动更新") ||
-        item.tags.includes("遥测/上报")
-      ) {
-        updaterTelemetry += 1;
-      }
-      if (item.advice === "keep_recommended") keep += 1;
-    }
-    return {
-      all: scopedItems.length,
-      recommendDisable,
-      orphaned,
-      updaterTelemetry,
-      keep,
-    };
-  }, [scopedItems]);
-
-  const categoryCounts = useMemo(() => {
-    const counts: Record<CategoryFilter, number> = {
-      all: scopedItems.length,
-      boot_logon: 0,
-      scheduled_task: 0,
-      service: 0,
-      driver: 0,
-      store_app: 0,
-      other: 0,
-    };
-    for (const item of scopedItems) {
-      counts[item.category] += 1;
-    }
-    return counts;
-  }, [scopedItems]);
-
-  // 3. Apply category, triage, status, and search filters (before letter filter so A-Z strip shows available letters)
+  // Scoped items for list sections
   const preLetterItems = useMemo(() => {
+    if (nav !== "triage" && nav !== "apps" && nav !== "processes") return [];
     const q = searchQuery.trim().toLowerCase();
-    return scopedItems.filter((item) => {
-      if (categoryFilter !== "all" && item.category !== categoryFilter) {
-        return false;
-      }
-      if (statusFilter === "enabled" && !item.enabled) return false;
-      if (statusFilter === "disabled" && item.enabled) return false;
-      if (statusFilter === "blacklisted" && !item.inBlacklist) return false;
 
-      if (triageFilter === "recommend_disable") {
+    return cleanItems.filter((item) => {
+      if (nav === "triage") {
         if (
-          item.advice !== "disable_orphaned" &&
-          item.advice !== "disable_recommended"
+          !item.canDisable ||
+          (item.advice !== "disable_orphaned" &&
+            item.advice !== "disable_recommended")
         ) {
           return false;
         }
-      } else if (triageFilter === "orphaned" && !item.fileMissing) {
+      } else if (nav === "apps" && item.itemGroup !== "app") {
         return false;
-      } else if (
-        triageFilter === "updater_telemetry" &&
-        !item.tags.includes("自动更新") &&
-        !item.tags.includes("遥测/上报")
-      ) {
-        return false;
-      } else if (
-        triageFilter === "keep" &&
-        item.advice !== "keep_recommended"
-      ) {
+      } else if (nav === "processes" && item.itemGroup !== "process") {
         return false;
       }
 
@@ -530,12 +507,23 @@ export default function App() {
         item.description.toLowerCase().includes(q) ||
         item.imagePath.toLowerCase().includes(q) ||
         item.entryLocation.toLowerCase().includes(q) ||
+        item.launchString.toLowerCase().includes(q) ||
         item.tags.some((t) => t.toLowerCase().includes(q))
       );
     });
-  }, [scopedItems, categoryFilter, statusFilter, triageFilter, searchQuery]);
+  }, [cleanItems, nav, searchQuery]);
 
-  // Available A-Z buckets in current view
+  const filteredTrayApps = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return trayApps;
+    return trayApps.filter(
+      (t) =>
+        t.displayName.toLowerCase().includes(q) ||
+        t.processName.toLowerCase().includes(q) ||
+        t.exePath.toLowerCase().includes(q),
+    );
+  }, [trayApps, searchQuery]);
+
   const letterCounts = useMemo(() => {
     const map: Record<string, number> = { all: preLetterItems.length };
     for (const item of preLetterItems) {
@@ -545,8 +533,7 @@ export default function App() {
     return map;
   }, [preLetterItems]);
 
-  // 4. Apply letter filter + user-selected sorting
-  const filteredItems = useMemo(() => {
+  const displayedItems = useMemo(() => {
     const list =
       letterFilter === "all"
         ? [...preLetterItems]
@@ -571,10 +558,9 @@ export default function App() {
           const cmp = pubA.localeCompare(pubB, "zh-Hans-CN", {
             sensitivity: "base",
           });
-          if (cmp !== 0) return cmp;
-          return nameA.localeCompare(nameB, "zh-Hans-CN", {
-            sensitivity: "base",
-          });
+          return cmp !== 0
+            ? cmp
+            : nameA.localeCompare(nameB, "zh-Hans-CN", { sensitivity: "base" });
         }
         case "enabled_first": {
           if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
@@ -586,10 +572,9 @@ export default function App() {
         default: {
           if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
           const rankDiff = ADVICE_RANK[a.advice] - ADVICE_RANK[b.advice];
-          if (rankDiff !== 0) return rankDiff;
-          return nameA.localeCompare(nameB, "zh-Hans-CN", {
-            sensitivity: "base",
-          });
+          return rankDiff !== 0
+            ? rankDiff
+            : nameA.localeCompare(nameB, "zh-Hans-CN", { sensitivity: "base" });
         }
       }
     });
@@ -597,81 +582,100 @@ export default function App() {
     return list;
   }, [preLetterItems, letterFilter, sortBy]);
 
-  // 5. Optional Vendor Grouping
   const vendorGroups = useMemo(() => {
     if (!groupByVendor) return [];
     const groups = new Map<string, StartupItem[]>();
-    for (const item of filteredItems) {
-      const vendor = item.publisher.trim() || "未知发布者 / 未签名";
+    for (const item of displayedItems) {
+      const vendor = item.publisher.trim() || "未知发布者";
       const existing = groups.get(vendor);
-      if (existing) {
-        existing.push(item);
-      } else {
-        groups.set(vendor, [item]);
-      }
+      if (existing) existing.push(item);
+      else groups.set(vendor, [item]);
     }
     return Array.from(groups.entries()).sort((a, b) => {
       if (a[0].startsWith("未知") !== b[0].startsWith("未知")) {
         return a[0].startsWith("未知") ? 1 : -1;
       }
-      return b[1].length - a[1].length || a[0].localeCompare(b[0], "zh-Hans-CN");
+      return (
+        b[1].length - a[1].length || a[0].localeCompare(b[0], "zh-Hans-CN")
+      );
     });
-  }, [filteredItems, groupByVendor]);
+  }, [displayedItems, groupByVendor]);
 
-  const filterTabs: { key: CategoryFilter; label: string }[] = useMemo(() => {
-    if (viewScope === "apps") {
-      return [
-        { key: "all", label: "全部应用" },
-        { key: "boot_logon", label: "开机自启" },
-        { key: "store_app", label: "商店应用" },
-      ];
-    }
-    if (viewScope === "processes") {
-      return [
-        { key: "all", label: "全部进程" },
-        { key: "scheduled_task", label: "计划任务" },
-        { key: "service", label: "后台服务" },
-        ...(!hideDrivers ? [{ key: "driver" as const, label: "系统驱动" }] : []),
-        ...(categoryCounts.other > 0
-          ? [{ key: "other" as const, label: "其他组件" }]
-          : []),
-      ];
-    }
-    return [
-      { key: "all", label: "全部" },
-      { key: "boot_logon", label: "开机自启" },
-      { key: "store_app", label: "商店应用" },
-      { key: "scheduled_task", label: "计划任务" },
-      { key: "service", label: "后台服务" },
-      ...(!hideDrivers ? [{ key: "driver" as const, label: "系统驱动" }] : []),
-      ...(categoryCounts.other > 0
-        ? [{ key: "other" as const, label: "其他组件" }]
-        : []),
-    ];
-  }, [viewScope, hideDrivers, categoryCounts.other]);
+  const navMeta: {
+    key: NavSection;
+    label: string;
+    subtitle: string;
+    count: number;
+    icon: typeof Power;
+    highlight?: boolean;
+  }[] = [
+    {
+      key: "tray",
+      label: "当前托盘",
+      subtitle: "任务栏右下角运行中图标，所见即所得一键禁自启",
+      count: navCounts.tray,
+      icon: LayoutPanelLeft,
+    },
+    {
+      key: "triage",
+      label: "建议清理",
+      subtitle: "自动识别残留失效项、后台更新器与非必要启动器",
+      count: navCounts.triage,
+      icon: Sparkles,
+      highlight: navCounts.triage > 0,
+    },
+    {
+      key: "apps",
+      label: "应用程序",
+      subtitle: "开机自启软件与 Microsoft Store 应用（含 Copilot 等）",
+      count: navCounts.apps,
+      icon: AppWindow,
+    },
+    {
+      key: "processes",
+      label: "后台进程",
+      subtitle: "计划任务与 Windows 服务（已默认过滤系统组件）",
+      count: navCounts.processes,
+      icon: Cpu,
+    },
+    {
+      key: "guard",
+      label: "防复活守护",
+      subtitle: "主程序平时零驻留，仅开机拉起 CleanerGuard 秒级巡检",
+      count: navCounts.guard,
+      icon: ShieldAlert,
+    },
+    {
+      key: "undo",
+      label: "撤销历史",
+      subtitle: "所有禁用与恢复均有本地 JSON 备份，随时一键回滚",
+      count: navCounts.undo,
+      icon: History,
+    },
+  ];
 
-  function handleScopeChange(nextScope: ViewScope) {
-    setViewScope(nextScope);
-    setCategoryFilter("all");
-    setLetterFilter("all");
-  }
-
-  const activeUndoCount = undoHistory.filter((r) => !r.reverted).length;
+  const activeSection = navMeta.find((n) => n.key === nav)!;
+  const isListSection = nav === "triage" || nav === "apps" || nav === "processes";
+  const latestReport = lastSweepReport ?? guardStatus?.lastRun ?? null;
+  const guardRegistered = guardStatus?.taskRegistered ?? false;
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 transition-colors dark:bg-zinc-950 dark:text-zinc-100">
-      {/* Top Fluent Header */}
-      <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/85 backdrop-blur-xl dark:border-zinc-800/80 dark:bg-zinc-900/85">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-sm shadow-blue-500/25">
-              <Power className="h-5 w-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-base font-semibold tracking-tight">StartupCleaner</h1>
+    <div className="flex h-screen overflow-hidden bg-[#F4F5F7] text-slate-900 dark:bg-zinc-950 dark:text-zinc-100">
+      {/* Quiet Mica Left Sidebar */}
+      <aside className="flex w-56 shrink-0 flex-col justify-between border-r border-slate-200/80 bg-[#ECEEF2]/80 p-3.5 dark:border-zinc-800/80 dark:bg-zinc-900/75">
+        <div>
+          {/* Brand + Privilege */}
+          <div className="mb-5 px-2 pt-1">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-xs">
+                <Power className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <h1 className="truncate text-sm font-semibold tracking-tight">
+                  StartupCleaner
+                </h1>
                 {isElevated ? (
-                  <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                     <ShieldCheck className="h-3 w-3" />
                     管理员权限
                   </span>
@@ -679,482 +683,265 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleRelaunchAsAdmin}
-                    title="当前为标准用户权限，修改 HKLM/服务/计划任务时可点击提权"
-                    className="inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 transition hover:bg-amber-500/20 dark:bg-amber-400/15 dark:text-amber-300"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 hover:underline dark:text-amber-400"
                   >
                     <Shield className="h-3 w-3" />
-                    标准权限 · 点击提权
+                    标准权限 · 提权
                   </button>
                 )}
               </div>
-              <p className="text-xs text-slate-500 dark:text-zinc-400">
-                应用与进程分离 · 智能关闭建议 · 开机静默防复活
-              </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Scan Mode Segmented Control */}
-            <div className="flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 text-xs dark:border-zinc-800 dark:bg-zinc-800/80">
-              <button
-                type="button"
-                onClick={() => setScanMode("fast")}
-                disabled={scanning}
-                className={`rounded-md px-2.5 py-1.5 font-medium transition ${
-                  scanMode === "fast"
-                    ? "bg-white text-slate-900 shadow-xs dark:bg-zinc-700 dark:text-white"
-                    : "text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200"
-                }`}
-              >
-                极速扫描
-              </button>
-              <button
-                type="button"
-                onClick={() => setScanMode("deep")}
-                disabled={scanning}
-                className={`rounded-md px-2.5 py-1.5 font-medium transition ${
-                  scanMode === "deep"
-                    ? "bg-white text-slate-900 shadow-xs dark:bg-zinc-700 dark:text-white"
-                    : "text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200"
-                }`}
-              >
-                深度扫描
-              </button>
-            </div>
+          {/* Primary Navigation */}
+          <nav className="space-y-1">
+            {navMeta.map((item) => {
+              const Icon = item.icon;
+              const active = nav === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => {
+                    setNav(item.key);
+                    setLetterFilter("all");
+                    setFilterOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition ${
+                    active
+                      ? "bg-white text-slate-950 shadow-2xs dark:bg-zinc-800 dark:text-white"
+                      : "text-slate-600 hover:bg-white/55 hover:text-slate-900 dark:text-zinc-400 dark:hover:bg-zinc-800/50 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Icon
+                      className={`h-4 w-4 ${
+                        active
+                          ? "text-blue-600 dark:text-blue-400"
+                          : "text-slate-400 dark:text-zinc-500"
+                      }`}
+                    />
+                    <span>{item.label}</span>
+                  </span>
+                  {item.count > 0 && (
+                    <span
+                      className={`rounded-md px-1.5 py-0.5 text-[10px] tabular-nums ${
+                        item.highlight
+                          ? "bg-rose-500/12 font-semibold text-rose-600 dark:bg-rose-500/20 dark:text-rose-300"
+                          : "text-slate-400 dark:text-zinc-500"
+                      }`}
+                    >
+                      {item.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
 
+        {/* Bottom Quiet Controls */}
+        <div className="space-y-2.5 border-t border-slate-200/70 pt-3 dark:border-zinc-800">
+          <div className="flex rounded-lg bg-slate-200/70 p-0.5 text-[11px] dark:bg-zinc-800">
             <button
               type="button"
-              onClick={() => handleScan()}
               disabled={scanning}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white shadow-sm shadow-blue-600/20 transition hover:bg-blue-700 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+              onClick={() => {
+                setScanMode("fast");
+                handleScan("fast");
+              }}
+              className={`flex-1 rounded-md py-1 font-medium transition ${
+                scanMode === "fast"
+                  ? "bg-white text-slate-900 shadow-2xs dark:bg-zinc-700 dark:text-white"
+                  : "text-slate-500 dark:text-zinc-400"
+              }`}
+            >
+              极速扫描
+            </button>
+            <button
+              type="button"
+              disabled={scanning}
+              onClick={() => {
+                setScanMode("deep");
+                handleScan("deep");
+              }}
+              className={`flex-1 rounded-md py-1 font-medium transition ${
+                scanMode === "deep"
+                  ? "bg-white text-slate-900 shadow-2xs dark:bg-zinc-700 dark:text-white"
+                  : "text-slate-500 dark:text-zinc-400"
+              }`}
+            >
+              深度扫描
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={scanning}
+              onClick={() => handleScan()}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-3 py-2 text-xs font-medium text-white shadow-xs transition hover:bg-blue-700 disabled:opacity-60"
             >
               {scanning ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <RefreshCw className="h-3.5 w-3.5" />
               )}
-              {scanning ? "扫描中..." : "扫描"}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setGuardOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  guardStatus?.taskRegistered
-                    ? "bg-emerald-500"
-                    : "bg-slate-300 dark:bg-zinc-600"
-                }`}
-              />
-              <ShieldAlert className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-              <span>防复活守护</span>
-              {blacklist.length > 0 && (
-                <span className="rounded bg-indigo-500/12 px-1.5 py-0.5 text-[10px] text-indigo-700 dark:bg-indigo-400/15 dark:text-indigo-300">
-                  {blacklist.length}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setUndoOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-            >
-              <History className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-              <span>撤销历史</span>
-              {activeUndoCount > 0 && (
-                <span className="rounded bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-700 dark:bg-amber-400/15 dark:text-amber-300">
-                  {activeUndoCount}
-                </span>
-              )}
+              <span>{scanning ? "扫描中..." : "重新扫描"}</span>
             </button>
 
             <button
               type="button"
               onClick={() => setDarkMode((prev) => !prev)}
               aria-label="切换明暗主题"
-              className="flex h-8.5 w-8.5 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+              className="flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
             >
               {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
           </div>
-        </div>
-      </header>
 
-      <main className="mx-auto max-w-6xl px-5 py-5">
-        {/* Primary Scope Switcher: Apps vs Background Processes vs All */}
-        <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex rounded-xl border border-slate-200/90 bg-white p-1 shadow-2xs dark:border-zinc-800 dark:bg-zinc-900">
-            <button
-              type="button"
-              onClick={() => handleScopeChange("apps")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
-                viewScope === "apps"
-                  ? "bg-blue-600 text-white shadow-xs"
-                  : "text-slate-600 hover:bg-slate-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
-              }`}
-            >
-              <AppWindow className="h-4 w-4" />
-              <span>应用程序</span>
-              <span
-                className={`rounded-md px-1.5 py-0.5 text-[11px] ${
-                  viewScope === "apps"
-                    ? "bg-white/20 text-white"
-                    : "bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-zinc-400"
-                }`}
-              >
-                {scopeCounts.apps}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleScopeChange("processes")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
-                viewScope === "processes"
-                  ? "bg-blue-600 text-white shadow-xs"
-                  : "text-slate-600 hover:bg-slate-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
-              }`}
-            >
-              <Cpu className="h-4 w-4" />
-              <span>后台进程与服务</span>
-              <span
-                className={`rounded-md px-1.5 py-0.5 text-[11px] ${
-                  viewScope === "processes"
-                    ? "bg-white/20 text-white"
-                    : "bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-zinc-400"
-                }`}
-              >
-                {scopeCounts.processes}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleScopeChange("all")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
-                viewScope === "all"
-                  ? "bg-blue-600 text-white shadow-xs"
-                  : "text-slate-600 hover:bg-slate-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
-              }`}
-            >
-              <Layers className="h-4 w-4" />
-              <span>全部</span>
-              <span
-                className={`rounded-md px-1.5 py-0.5 text-[11px] ${
-                  viewScope === "all"
-                    ? "bg-white/20 text-white"
-                    : "bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-zinc-400"
-                }`}
-              >
-                {scopeCounts.all}
-              </span>
-            </button>
-          </div>
-
-          {/* Sort + Group by Vendor + View Mode */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-zinc-800 dark:bg-zinc-900">
-              <ArrowUpDown className="h-3.5 w-3.5 text-slate-400" />
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as SortMode)}
-                className="bg-transparent font-medium text-slate-700 outline-none dark:text-zinc-200"
-              >
-                <option value="advice" className="dark:bg-zinc-900">智能建议优先</option>
-                <option value="name_asc" className="dark:bg-zinc-900">首字母 A → Z</option>
-                <option value="name_desc" className="dark:bg-zinc-900">首字母 Z → A</option>
-                <option value="publisher_asc" className="dark:bg-zinc-900">按厂商/发布者</option>
-                <option value="enabled_first" className="dark:bg-zinc-900">已启用优先</option>
-              </select>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setGroupByVendor((prev) => !prev)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-                groupByVendor
-                  ? "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:border-blue-400/40 dark:bg-blue-400/15 dark:text-blue-300"
-                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
-              }`}
-            >
-              <Building2 className="h-3.5 w-3.5" />
-              <span>按厂商分组</span>
-            </button>
-
-            <div className="flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-zinc-800 dark:bg-zinc-800/80">
-              <button
-                type="button"
-                onClick={() => setViewMode("list")}
-                title="列表视图"
-                className={`rounded-md p-1.5 transition ${
-                  viewMode === "list"
-                    ? "bg-white text-slate-900 shadow-xs dark:bg-zinc-700 dark:text-white"
-                    : "text-slate-500 hover:text-slate-800 dark:text-zinc-400"
-                }`}
-              >
-                <List className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode("card")}
-                title="卡片视图"
-                className={`rounded-md p-1.5 transition ${
-                  viewMode === "card"
-                    ? "bg-white text-slate-900 shadow-xs dark:bg-zinc-700 dark:text-white"
-                    : "text-slate-500 hover:text-slate-800 dark:text-zinc-400"
-                }`}
-              >
-                <LayoutGrid className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Search, Noise Reduction, Triage Chips & A-Z Index */}
-        <div className="mb-4 flex flex-col gap-3 rounded-xl border border-slate-200/80 bg-white p-3.5 shadow-2xs dark:border-zinc-800/80 dark:bg-zinc-900/70">
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="relative min-w-[220px] flex-1">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="搜索名称、厂商、路径、标签（如：自动更新、残留）..."
-                className="w-full rounded-lg border border-slate-200 bg-slate-50/70 py-1.5 pr-3 pl-9 text-sm outline-none transition focus:border-blue-500 focus:bg-white dark:border-zinc-800 dark:bg-zinc-950/60 dark:focus:border-blue-500 dark:focus:bg-zinc-950"
-              />
-            </div>
-
-            <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200/80 bg-slate-50/80 px-2.5 py-1.5 text-xs font-medium select-none dark:border-zinc-800 dark:bg-zinc-950/60">
-              <Filter className="h-3.5 w-3.5 text-slate-500 dark:text-zinc-400" />
-              <span>隐藏微软组件</span>
-              {summary && summary.microsoftCount > 0 && (
-                <span className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-zinc-800 dark:text-zinc-400">
-                  {summary.microsoftCount}
-                </span>
-              )}
-              <button
-                type="button"
-                role="switch"
-                aria-checked={hideMicrosoft}
-                onClick={() => setHideMicrosoft((prev) => !prev)}
-                className={`relative inline-flex h-4.5 w-8 shrink-0 items-center rounded-full transition-colors ${
-                  hideMicrosoft ? "bg-blue-600" : "bg-slate-300 dark:bg-zinc-700"
-                }`}
-              >
-                <span
-                  className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
-                    hideMicrosoft ? "translate-x-4" : "translate-x-0.5"
-                  }`}
-                />
-              </button>
-            </label>
-
-            <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200/80 bg-slate-50/80 px-2.5 py-1.5 text-xs font-medium select-none dark:border-zinc-800 dark:bg-zinc-950/60">
-              <HardDrive className="h-3.5 w-3.5 text-slate-500 dark:text-zinc-400" />
-              <span>隐藏系统驱动</span>
-              {summary && summary.driverCount > 0 && (
-                <span className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-zinc-800 dark:text-zinc-400">
-                  {summary.driverCount}
-                </span>
-              )}
-              <button
-                type="button"
-                role="switch"
-                aria-checked={hideDrivers}
-                onClick={() => {
-                  setHideDrivers((prev) => {
-                    const next = !prev;
-                    if (next && categoryFilter === "driver") {
-                      setCategoryFilter("all");
-                    }
-                    return next;
-                  });
-                }}
-                className={`relative inline-flex h-4.5 w-8 shrink-0 items-center rounded-full transition-colors ${
-                  hideDrivers ? "bg-blue-600" : "bg-slate-300 dark:bg-zinc-700"
-                }`}
-              >
-                <span
-                  className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
-                    hideDrivers ? "translate-x-4" : "translate-x-0.5"
-                  }`}
-                />
-              </button>
-            </label>
-          </div>
-
-          {/* Smart Triage Quick Filters */}
           {summary && (
-            <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2.5 dark:border-zinc-800/70">
-              <span className="mr-1 text-[11px] font-medium text-slate-400 dark:text-zinc-500">
-                快速决策:
-              </span>
-              {[
-                { key: "all" as const, label: "全部", count: triageCounts.all, accent: "" },
-                {
-                  key: "recommend_disable" as const,
-                  label: "🎯 建议关闭",
-                  count: triageCounts.recommendDisable,
-                  accent: "text-orange-700 dark:text-orange-300",
-                },
-                {
-                  key: "orphaned" as const,
-                  label: "💀 残留失效",
-                  count: triageCounts.orphaned,
-                  accent: "text-rose-700 dark:text-rose-300",
-                },
-                {
-                  key: "updater_telemetry" as const,
-                  label: "🔄 更新/遥测",
-                  count: triageCounts.updaterTelemetry,
-                  accent: "text-amber-700 dark:text-amber-300",
-                },
-                {
-                  key: "keep" as const,
-                  label: "🛡️ 建议保留",
-                  count: triageCounts.keep,
-                  accent: "text-teal-700 dark:text-teal-300",
-                },
-              ].map((chip) => {
-                const active = triageFilter === chip.key;
-                return (
-                  <button
-                    key={chip.key}
-                    type="button"
-                    onClick={() => setTriageFilter(chip.key)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                      active
-                        ? "bg-blue-600 text-white shadow-2xs"
-                        : `bg-slate-100 hover:bg-slate-200/70 dark:bg-zinc-800/80 dark:hover:bg-zinc-800 ${chip.accent || "text-slate-700 dark:text-zinc-300"}`
-                    }`}
-                  >
-                    <span>{chip.label}</span>
-                    <span
-                      className={`rounded px-1 text-[10px] ${
-                        active
-                          ? "bg-white/20 text-white"
-                          : "bg-white/80 text-slate-500 dark:bg-zinc-900/70 dark:text-zinc-400"
-                      }`}
-                    >
-                      {chip.count}
-                    </span>
-                  </button>
-                );
-              })}
+            <div className="px-1 text-[11px] text-slate-400 dark:text-zinc-500">
+              上次扫描 {summary.elapsedMs} ms · 共 {summary.totalCount} 项
             </div>
           )}
+        </div>
+      </aside>
 
-          {/* Category Sub-tabs & Status Filter */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {filterTabs.map((tab) => {
-                const active = categoryFilter === tab.key;
-                return (
-                  <button
-                    key={tab.key}
-                    type="button"
-                    onClick={() => setCategoryFilter(tab.key)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                      active
-                        ? "bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
-                        : "bg-slate-100 text-slate-600 hover:bg-slate-200/70 dark:bg-zinc-800/80 dark:text-zinc-400 dark:hover:bg-zinc-800"
-                    }`}
-                  >
-                    <span>{tab.label}</span>
-                    <span
-                      className={`rounded px-1 text-[11px] ${
-                        active
-                          ? "bg-white/20 text-white dark:bg-zinc-900/15 dark:text-zinc-900"
-                          : "bg-slate-200/80 text-slate-500 dark:bg-zinc-700 dark:text-zinc-300"
-                      }`}
-                    >
-                      {categoryCounts[tab.key]}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value as StatusFilter)}
-                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300"
-              >
-                <option value="all">全部状态</option>
-                <option value="enabled">仅已启用</option>
-                <option value="disabled">仅已禁用</option>
-                <option value="blacklisted">仅防复活黑名单</option>
-              </select>
-
-              {summary && (
-                <div className="text-xs text-slate-500 dark:text-zinc-400">
-                  耗时{" "}
-                  <span className="font-medium text-slate-700 dark:text-zinc-200">
-                    {summary.elapsedMs} ms
-                  </span>
-                  {" · "}当前显示{" "}
-                  <span className="font-medium text-blue-600 dark:text-blue-400">
-                    {filteredItems.length}
-                  </span>{" "}
-                  项
-                </div>
-              )}
-            </div>
+      {/* Main Content Workspace */}
+      <main className="flex min-w-0 flex-1 flex-col overflow-y-auto px-7 py-6">
+        {/* Single Calm Header Row */}
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0">
+            <h2 className="text-lg font-semibold tracking-tight">
+              {activeSection.label}
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
+              {activeSection.subtitle}
+            </p>
           </div>
 
-          {/* A-Z Quick Jump Index Bar */}
-          {summary && preLetterItems.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1 border-t border-slate-100 pt-2.5 dark:border-zinc-800/70">
-              <span className="mr-1 text-[11px] font-medium text-slate-400 dark:text-zinc-500">
-                首字母索引:
-              </span>
-              {INITIAL_BUCKETS.map((bucket) => {
-                const count = letterCounts[bucket] ?? 0;
-                const active = letterFilter === bucket;
-                const disabled = bucket !== "all" && count === 0;
-                return (
+          {(nav === "tray" || isListSection) && (
+            <div className="relative flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="搜索 Copilot、Steam、厂商..."
+                  className="w-56 rounded-xl border border-slate-200 bg-white py-1.5 pr-3 pl-8 text-xs outline-none transition focus:border-blue-500 dark:border-zinc-800 dark:bg-zinc-900 dark:focus:border-blue-500"
+                />
+              </div>
+
+              {isListSection && (
+                <>
+                  <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-zinc-800 dark:bg-zinc-900">
+                    <ArrowUpDown className="h-3.5 w-3.5 text-slate-400" />
+                    <select
+                      value={sortBy}
+                      onChange={(e) => setSortBy(e.target.value as SortMode)}
+                      className="bg-transparent font-medium text-slate-700 outline-none dark:text-zinc-200"
+                    >
+                      <option value="advice" className="dark:bg-zinc-900">
+                        智能建议优先
+                      </option>
+                      <option value="name_asc" className="dark:bg-zinc-900">
+                        首字母 A → Z
+                      </option>
+                      <option value="name_desc" className="dark:bg-zinc-900">
+                        首字母 Z → A
+                      </option>
+                      <option value="publisher_asc" className="dark:bg-zinc-900">
+                        按厂商排序
+                      </option>
+                      <option value="enabled_first" className="dark:bg-zinc-900">
+                        已启用优先
+                      </option>
+                    </select>
+                  </div>
+
                   <button
-                    key={bucket}
                     type="button"
-                    disabled={disabled}
-                    onClick={() =>
-                      setLetterFilter((prev) =>
-                        prev === bucket && bucket !== "all" ? "all" : bucket,
-                      )
-                    }
-                    title={bucket === "all" ? "显示全部" : `${bucket} (${count} 项)`}
-                    className={`min-w-[24px] rounded px-1.5 py-0.5 text-[11px] font-medium transition ${
-                      active
-                        ? "bg-blue-600 text-white"
-                        : disabled
-                          ? "cursor-default text-slate-300 dark:text-zinc-700"
-                          : "bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
+                    onClick={() => setFilterOpen((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                      filterOpen
+                        ? "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300"
+                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
                     }`}
                   >
-                    {bucket === "all" ? "全部" : bucket}
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    <span>过滤</span>
                   </button>
-                );
-              })}
+
+                  {filterOpen && (
+                    <div className="absolute top-11 right-0 z-30 w-64 space-y-2.5 rounded-2xl border border-slate-200 bg-white p-4 text-xs shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+                      <label className="flex cursor-pointer items-center justify-between">
+                        <span>隐藏微软系统组件 ({summary?.microsoftCount ?? 0})</span>
+                        <input
+                          type="checkbox"
+                          checked={hideSystemMicrosoft}
+                          onChange={(e) => setHideSystemMicrosoft(e.target.checked)}
+                          className="accent-blue-600"
+                        />
+                      </label>
+                      <label className="flex cursor-pointer items-center justify-between">
+                        <span>隐藏系统内核驱动 ({summary?.driverCount ?? 0})</span>
+                        <input
+                          type="checkbox"
+                          checked={hideDrivers}
+                          onChange={(e) => setHideDrivers(e.target.checked)}
+                          className="accent-blue-600"
+                        />
+                      </label>
+                      <label className="flex cursor-pointer items-center justify-between">
+                        <span>按厂商折叠分组</span>
+                        <input
+                          type="checkbox"
+                          checked={groupByVendor}
+                          onChange={(e) => setGroupByVendor(e.target.checked)}
+                          className="accent-blue-600"
+                        />
+                      </label>
+                      <label className="flex cursor-pointer items-center justify-between">
+                        <span>显示 A–Z 首字母索引</span>
+                        <input
+                          type="checkbox"
+                          checked={showAlphaBar}
+                          onChange={(e) => {
+                            setShowAlphaBar(e.target.checked);
+                            if (!e.target.checked) setLetterFilter("all");
+                          }}
+                          className="accent-blue-600"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           )}
         </div>
 
-        {/* Error / UAC Elevation Prompt Banner */}
+        {/* Error / UAC Elevation Prompt */}
         {errorMsg && (
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200">
             <div className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>{errorMsg}</span>
+              <div>
+                <span>{errorMsg}</span>
+                {needsElevationPrompt && isElevated && (
+                  <p className="mt-0.5 text-[11px] text-rose-700/80 dark:text-rose-300/80">
+                    当前已是管理员权限，该项可能受 Windows SYSTEM / TrustedInstaller 权限锁定，系统不允许修改。
+                  </p>
+                )}
+              </div>
             </div>
             {needsElevationPrompt && !isElevated && (
               <button
                 type="button"
                 onClick={handleRelaunchAsAdmin}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 font-medium text-white transition hover:bg-rose-700"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 font-medium text-white hover:bg-rose-700"
               >
                 <Shield className="h-3.5 w-3.5" />
                 以管理员身份重启
@@ -1163,44 +950,70 @@ export default function App() {
           </div>
         )}
 
-        {/* Initial Empty State */}
-        {!summary && !scanning && (
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white/70 px-6 py-20 text-center dark:border-zinc-800 dark:bg-zinc-900/40">
-            <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-500/10 text-blue-600 dark:bg-blue-400/15 dark:text-blue-400">
-              <Sparkles className="h-7 w-7" />
-            </div>
-            <h2 className="mb-1.5 text-base font-semibold">StartupCleaner 准备就绪</h2>
-            <p className="mb-6 max-w-md text-xs leading-relaxed text-slate-500 dark:text-zinc-400">
-              扫描后将自动区分「应用程序」与「后台进程」，按目标是否残留、自动更新/遥测特征标注「建议关闭 / 建议保留」，并支持首字母检索与按厂商分组。
-            </p>
-            <button
-              type="button"
-              onClick={() => handleScan()}
-              className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-medium text-white shadow-sm shadow-blue-600/20 transition hover:bg-blue-700"
-            >
-              <RefreshCw className="h-4 w-4" />
-              立即扫描启动项
-            </button>
-          </div>
-        )}
-
-        {/* Loading Skeleton */}
+        {/* Loading State on Initial Scan */}
         {scanning && !summary && (
-          <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white py-20 dark:border-zinc-800 dark:bg-zinc-900/60">
-            <Loader2 className="mb-3 h-8 w-8 animate-spin text-blue-600" />
-            <p className="text-sm font-medium">正在静默扫描并智能分析启动项...</p>
-            <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-              正在提取图标、识别残留与自动更新组件
+          <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border border-slate-200/80 bg-white py-20 dark:border-zinc-800/80 dark:bg-zinc-900/60">
+            <Loader2 className="mb-3 h-7 w-7 animate-spin text-blue-600" />
+            <p className="text-sm font-medium">正在扫描托盘应用与全量启动项...</p>
+            <p className="mt-1 text-xs text-slate-400">
+              正在识别 UWP 商店应用显示名称并提取高清图标
             </p>
           </div>
         )}
 
-        {/* Results: Flat or Vendor-Grouped */}
-        {summary && (
-          <>
-            {filteredItems.length === 0 ? (
-              <div className="rounded-xl border border-slate-200 bg-white px-6 py-12 text-center text-sm text-slate-500 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-400">
-                当前分组或筛选条件下没有匹配项，可切换「应用程序 / 后台进程与服务 / 全部」或清空过滤条件。
+        {/* 1. WYSIWYG Live System Tray View */}
+        {nav === "tray" && (!scanning || summary) && (
+          <TrayView
+            trayApps={filteredTrayApps}
+            startupItems={summary?.items ?? []}
+            refreshing={refreshingTray}
+            busyItemIds={busyItemIds}
+            busyTrayPaths={busyTrayPaths}
+            onRefreshTray={handleRefreshTray}
+            onToggleEnabled={handleToggleEnabled}
+            onToggleBlacklist={handleToggleBlacklist}
+            onTerminateTray={handleTerminateTray}
+            onRevealPath={handleRevealPath}
+          />
+        )}
+
+        {/* 2. List Views: Triage / Apps / Processes */}
+        {isListSection && summary && (
+          <div className="space-y-3">
+            {showAlphaBar && preLetterItems.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-200/80 bg-white px-3 py-2 dark:border-zinc-800/80 dark:bg-zinc-900/75">
+                {INITIAL_BUCKETS.map((bucket) => {
+                  const count = letterCounts[bucket] ?? 0;
+                  const active = letterFilter === bucket;
+                  const disabled = bucket !== "all" && count === 0;
+                  return (
+                    <button
+                      key={bucket}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() =>
+                        setLetterFilter((prev) =>
+                          prev === bucket && bucket !== "all" ? "all" : bucket,
+                        )
+                      }
+                      className={`min-w-[24px] rounded px-1.5 py-0.5 text-[11px] font-medium transition ${
+                        active
+                          ? "bg-blue-600 text-white"
+                          : disabled
+                            ? "text-slate-300 dark:text-zinc-700"
+                            : "text-slate-600 hover:bg-slate-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      }`}
+                    >
+                      {bucket === "all" ? "全部" : bucket}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {displayedItems.length === 0 ? (
+              <div className="rounded-2xl border border-slate-200/80 bg-white px-6 py-14 text-center text-xs text-slate-500 dark:border-zinc-800/80 dark:bg-zinc-900/60 dark:text-zinc-400">
+                当前分类或搜索条件下没有匹配项
               </div>
             ) : groupByVendor ? (
               <div className="space-y-3">
@@ -1210,7 +1023,7 @@ export default function App() {
                   return (
                     <div
                       key={vendor}
-                      className="overflow-hidden rounded-xl border border-slate-200/90 bg-white/60 dark:border-zinc-800/90 dark:bg-zinc-900/50"
+                      className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white dark:border-zinc-800/80 dark:bg-zinc-900/75"
                     >
                       <button
                         type="button"
@@ -1220,39 +1033,27 @@ export default function App() {
                             [vendor]: !prev[vendor],
                           }))
                         }
-                        className="flex w-full items-center justify-between bg-slate-100/70 px-4 py-2.5 text-left transition hover:bg-slate-100 dark:bg-zinc-800/50 dark:hover:bg-zinc-800"
+                        className="flex w-full items-center justify-between bg-slate-50/90 px-4 py-2.5 text-left transition hover:bg-slate-100/80 dark:bg-zinc-800/40 dark:hover:bg-zinc-800/70"
                       >
-                        <div className="flex items-center gap-2">
+                        <span className="flex items-center gap-2 text-xs font-semibold">
                           {collapsed ? (
                             <ChevronRight className="h-4 w-4 text-slate-400" />
                           ) : (
                             <ChevronDown className="h-4 w-4 text-slate-400" />
                           )}
-                          <Building2 className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                          <span className="text-xs font-semibold text-slate-800 dark:text-zinc-100">
-                            {vendor}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
-                          <span>已启用 {enabledInGroup}</span>
-                          <span>·</span>
-                          <span>共 {groupItems.length} 项</span>
-                        </div>
+                          <Building2 className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                          <span>{vendor}</span>
+                        </span>
+                        <span className="text-[11px] text-slate-400">
+                          开启 {enabledInGroup} / 共 {groupItems.length}
+                        </span>
                       </button>
-
                       {!collapsed && (
-                        <div
-                          className={
-                            viewMode === "card"
-                              ? "grid grid-cols-1 gap-3 p-3 md:grid-cols-2 lg:grid-cols-3"
-                              : "space-y-2 p-3"
-                          }
-                        >
+                        <div className="divide-y divide-slate-100 dark:divide-zinc-800/80">
                           {groupItems.map((item) => (
-                            <StartupItemView
+                            <StartupRow
                               key={item.id}
                               item={item}
-                              viewMode={viewMode}
                               busy={Boolean(busyItemIds[item.id])}
                               onToggleEnabled={handleToggleEnabled}
                               onToggleBlacklist={handleToggleBlacklist}
@@ -1266,18 +1067,11 @@ export default function App() {
                 })}
               </div>
             ) : (
-              <div
-                className={
-                  viewMode === "card"
-                    ? "grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3"
-                    : "space-y-2"
-                }
-              >
-                {filteredItems.map((item) => (
-                  <StartupItemView
+              <div className="divide-y divide-slate-100 overflow-hidden rounded-2xl border border-slate-200/80 bg-white dark:divide-zinc-800/80 dark:border-zinc-800/80 dark:bg-zinc-900/75">
+                {displayedItems.map((item) => (
+                  <StartupRow
                     key={item.id}
                     item={item}
-                    viewMode={viewMode}
                     busy={Boolean(busyItemIds[item.id])}
                     onToggleEnabled={handleToggleEnabled}
                     onToggleBlacklist={handleToggleBlacklist}
@@ -1286,34 +1080,194 @@ export default function App() {
                 ))}
               </div>
             )}
-          </>
+          </div>
+        )}
+
+        {/* 3. Inline Guard Panel */}
+        {nav === "guard" && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200/80 bg-white p-5 dark:border-zinc-800/80 dark:bg-zinc-900/75">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold">启用开机防复活守护</span>
+                  <span
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                      guardRegistered
+                        ? "bg-emerald-500/10 text-emerald-700 dark:bg-emerald-400/15 dark:text-emerald-300"
+                        : "bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-zinc-400"
+                    }`}
+                  >
+                    {guardRegistered ? "已注册计划任务" : "未启用"}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
+                  注册 AtLogOn + HighestAvailable 任务拉起 CleanerGuard.exe，开机免 UAC 巡检后秒退。
+                </p>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={guardRegistered}
+                disabled={busyGuardTask}
+                onClick={() => handleToggleGuardTask(!guardRegistered)}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:opacity-60 ${
+                  guardRegistered ? "bg-emerald-600" : "bg-slate-300 dark:bg-zinc-700"
+                }`}
+              >
+                {busyGuardTask ? (
+                  <Loader2 className="mx-auto h-3.5 w-3.5 animate-spin text-white" />
+                ) : (
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                      guardRegistered ? "translate-x-6" : "translate-x-1"
+                    }`}
+                  />
+                )}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white p-5 dark:border-zinc-800/80 dark:bg-zinc-900/75">
+              <div className="text-xs text-slate-600 dark:text-zinc-300">
+                {latestReport ? (
+                  <>
+                    最近巡检：{formatTime(latestReport.timestampUnix)} · 耗时{" "}
+                    <span className="font-semibold text-emerald-600">
+                      {latestReport.elapsedMs} ms
+                    </span>{" "}
+                    · 检查 {latestReport.checkedCount} 项 · 拦截{" "}
+                    {latestReport.blockedItems.length} 项
+                  </>
+                ) : (
+                  "尚未执行巡检，可点击右侧按钮实测耗时"
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={runningSweep}
+                onClick={handleRunSweepNow}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white transition hover:bg-indigo-700 disabled:opacity-60"
+              >
+                {runningSweep ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                <span>立即执行巡检</span>
+              </button>
+            </div>
+
+            <div className="divide-y divide-slate-100 overflow-hidden rounded-2xl border border-slate-200/80 bg-white dark:divide-zinc-800/80 dark:border-zinc-800/80 dark:bg-zinc-900/75">
+              {blacklist.length === 0 ? (
+                <div className="px-6 py-12 text-center text-xs text-slate-500 dark:text-zinc-400">
+                  防复活黑名单为空。可在「当前托盘」或「应用程序」中点击「防复活」添加。
+                </div>
+              ) : (
+                blacklist.map((entry) => (
+                  <div
+                    key={entry.itemId}
+                    className="flex items-center justify-between gap-4 px-4 py-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                        <span className="truncate text-sm font-medium">
+                          {entry.name}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 truncate pl-5.5 font-mono text-[11px] text-slate-400">
+                        {entry.entryLocation}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveBlacklistEntry(entry)}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 4. Inline Undo History */}
+        {nav === "undo" && (
+          <div className="space-y-3">
+            {undoHistory.length > 0 && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleClearUndo}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>清空历史</span>
+                </button>
+              </div>
+            )}
+            <div className="divide-y divide-slate-100 overflow-hidden rounded-2xl border border-slate-200/80 bg-white dark:divide-zinc-800/80 dark:border-zinc-800/80 dark:bg-zinc-900/75">
+              {undoHistory.length === 0 ? (
+                <div className="px-6 py-14 text-center text-xs text-slate-500 dark:text-zinc-400">
+                  暂无变更记录
+                </div>
+              ) : (
+                undoHistory.map((rec) => {
+                  const isBusy = busyUndoId === rec.recordId;
+                  return (
+                    <div
+                      key={rec.recordId}
+                      className={`flex items-center justify-between gap-4 px-4 py-3 ${
+                        rec.reverted ? "opacity-55" : ""
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-sm font-medium">
+                            {rec.name}
+                          </span>
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-zinc-800 dark:text-zinc-300">
+                            {rec.action === "disable" ? "无损禁用" : "恢复启用"}
+                          </span>
+                          <span className="text-[11px] text-slate-400">
+                            {rec.source} · {formatTime(rec.timestampUnix)}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 truncate font-mono text-[11px] text-slate-400">
+                          原状态: {rec.originalStateLabel} · {rec.entryLocation}
+                        </p>
+                      </div>
+
+                      {rec.reverted ? (
+                        <span className="shrink-0 text-xs text-slate-400">已撤销</span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleUndo(rec.recordId)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 py-1 text-xs font-medium text-blue-700 hover:bg-blue-500/20 disabled:opacity-50 dark:text-blue-300"
+                        >
+                          {isBusy ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <RotateCcw className="h-3 w-3" />
+                          )}
+                          <span>撤销</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
         )}
       </main>
 
-      <UndoDrawer
-        open={undoOpen}
-        records={undoHistory}
-        busyRecordId={busyUndoId}
-        onClose={() => setUndoOpen(false)}
-        onUndo={handleUndo}
-        onClear={handleClearUndo}
-      />
-
-      <GuardModal
-        open={guardOpen}
-        status={guardStatus}
-        blacklist={blacklist}
-        busyTask={busyGuardTask}
-        runningSweep={runningSweep}
-        lastSweepReport={lastSweepReport}
-        onClose={() => setGuardOpen(false)}
-        onToggleGuardTask={handleToggleGuardTask}
-        onRunSweepNow={handleRunSweepNow}
-        onRemoveBlacklist={handleRemoveBlacklistEntry}
-      />
-
       {toastMsg && (
-        <div className="fixed right-5 bottom-5 z-50 rounded-xl border border-slate-200 bg-slate-900 px-4 py-2.5 text-xs font-medium text-white shadow-lg dark:border-zinc-700 dark:bg-zinc-100 dark:text-zinc-900">
+        <div className="fixed right-5 bottom-5 z-50 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-medium text-white shadow-lg dark:bg-zinc-100 dark:text-zinc-900">
           {toastMsg}
         </div>
       )}

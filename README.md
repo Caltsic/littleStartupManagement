@@ -9,7 +9,7 @@
 基于微软官方 Sysinternals `autorunsc` 引擎 · 平时零驻留 · 一键无损禁用与撤销
 
 [![Release](https://img.shields.io/github/v/release/Caltsic/littleStartupManagement?style=flat-square&color=2563eb&label=Release)](https://github.com/Caltsic/littleStartupManagement/releases)
-[![Tests](https://img.shields.io/badge/Tests-16%2F16%20passing-10b981?style=flat-square&logo=checkmarx)](CHANGELOG.md)
+[![Tests](https://img.shields.io/badge/Tests-23%2F23%20passing-10b981?style=flat-square&logo=checkmarx)](CHANGELOG.md)
 [![Downloads](https://img.shields.io/github/downloads/Caltsic/littleStartupManagement/total?style=flat-square&color=0ea5e9&label=Downloads)](https://github.com/Caltsic/littleStartupManagement/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0ea5e9?style=flat-square&logo=windows)](https://github.com/Caltsic/littleStartupManagement/releases)
@@ -23,9 +23,9 @@
 
 <br />
 
-<img src="docs/screenshots/hero-light-apps.png" alt="StartupCleaner 主界面 — 应用与进程分离、智能建议与首字母索引" width="100%" />
+<img src="docs/screenshots/tray-wysiwyg.png" alt="StartupCleaner v0.2.0 主界面 — 系统托盘所见即所得与 Quiet Mica 侧边栏" width="100%" />
 
-<sub>▲ 浅色模式主界面：应用与后台进程分离、智能关闭建议标签（残留失效 / 建议关闭 / 建议保留）与 A–Z 快速索引</sub>
+<sub>▲ <b>系统托盘所见即所得（WYSIWYG）与 Quiet Mica 极简侧边栏</b>：直接映射 Windows 右下角任务栏运行中图标，绿点标识已关联开机自启项，点击图标即可定位并一键禁用开机自启、加入防复活黑名单或退出托盘进程</sub>
 
 </div>
 
@@ -36,25 +36,32 @@
 <table>
   <tr>
     <td width="50%" align="center">
+      <img src="docs/screenshots/hero-light-apps.png" alt="应用与进程分离 · 智能关闭建议与首字母索引" />
+      <br />
+      <b>应用 / 进程分离与智能清理建议</b>
+      <br />
+      <sub>自动识别残留失效、后台更新与遥测项，配合 A–Z 首字母快速定位</sub>
+    </td>
+    <td width="50%" align="center">
       <img src="docs/screenshots/dark-vendor-cards.png" alt="暗色模式 · 按厂商分组与卡片视图" />
       <br />
-      <b>暗色 Fluent 模式 · 按厂商分组 + 卡片视图</b>
+      <b>暗色 Fluent 模式 · 按厂商分组</b>
       <br />
       <sub>一键聚合同厂商的自启项与后台服务（如 Adobe、ASUS），快速批量排查</sub>
     </td>
+  </tr>
+  <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/guard-modal.png" alt="CleanerGuard 防复活静默巡检器" />
       <br />
       <b>零驻留防复活守护（CleanerGuard）</b>
       <br />
-      <sub>仅 322 KB 的独立守护程序，注册 AtLogOn 计划任务，开机 11 ms 压制复活项</sub>
+      <sub>仅 326 KB 的独立守护程序，注册 AtLogOn 计划任务，开机毫秒级压制复活项</sub>
     </td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center">
-      <img src="docs/screenshots/undo-drawer.png" alt="变更备份与一键撤销历史抽屉" width="76%" />
+    <td width="50%" align="center">
+      <img src="docs/screenshots/undo-drawer.png" alt="变更备份与一键撤销历史" />
       <br />
-      <b>完整操作备份与一键撤销抽屉</b>
+      <b>完整操作备份与一键撤销历史</b>
       <br />
       <sub>每次手动禁用或 CleanerGuard 自动拦截前均原子备份原始状态，随时零风险回滚</sub>
     </td>
@@ -83,30 +90,35 @@
 
 | 对比维度 | **StartupCleaner** | Windows 任务管理器 | 原版 Autoruns | 传统安全卫士 |
 | :--- | :---: | :---: | :---: | :---: |
+| **系统托盘所见即所得直关自启** | ✅ 实时映射托盘图标 + 关联多路径自启 | ❌ 无 | ❌ 无 | ❌ 无 |
 | **扫描范围（Run / 任务 / 服务 / UWP）** | ✅ 全量（基于 `autorunsc` + UWP 补齐） | ⚠️ 仅基础启动项 | ✅ 全量 | ⚠️ 覆盖不全 |
-| **应用与后台进程降噪分离** | ✅ 默认分离应用/进程 + 隐藏微软与驱动 | ❌ 混合展示 | ❌ 上千条原始列表 | ⚠️ 仅简单分类 |
+| **应用与后台进程降噪分离** | ✅ Quiet Mica 极简侧边栏 + 默认隐藏系统项 | ❌ 混合展示 | ❌ 上千条原始列表 | ⚠️ 仅简单分类 |
 | **清理决策辅助（残留/更新/遥测/安全）** | ✅ 自动识别并标注建议 | ❌ 无建议 | ❌ 需专业知识 | ⚠️ 常伴随推广捆绑 |
 | **无损禁用 + 随时一键撤销** | ✅ `AutorunsDisabled` + `StartupApproved` + JSON 事务日志 | ⚠️ 仅开关 | ✅ 原生无损（无可视化撤销历史） | ❌ 部分会直接删键 |
-| **防止软件更新后复活** | ✅ **322 KB** 开机秒巡检，平时零驻留 | ❌ 无 | ❌ 无 | ⚠️ 需常驻后台服务吃内存 |
-| **体积与纯净度** | ✅ ~4.3 MB · 开源零广告 | 系统自带 | ~1.5 MB（无现代 UI） | 数百 MB · 广告弹窗多 |
+| **防止软件更新后复活** | ✅ **326 KB** 开机秒巡检，平时零驻留 | ❌ 无 | ❌ 无 | ⚠️ 需常驻后台服务吃内存 |
+| **体积与纯净度** | ✅ ~4.4 MB · 开源零广告 | 系统自带 | ~1.5 MB（无现代 UI） | 数百 MB · 广告弹窗多 |
 
 ---
 
 ## ✨ 核心功能
 
+- **🧩 系统托盘所见即所得（WYSIWYG）**
+  - 打开软件即见 Windows 任务栏右下角正在运行的真实托盘应用（包括普通桌面软件、游戏启动器与 UWP / Copilot 等现代应用），不再为「知道它开机弹托盘但搜不到进程名」发愁。
+  - **托盘视觉 Dock + 绿点状态联动**：点击顶部实时托盘条中的任意图标即可快速定位卡片；绿点代表当前已关联启用中的开机自启项，支持直接 **一键禁用自启**、**加入防复活黑名单** 或 **安全退出当前托盘进程**（系统受保护核心托盘如 `SecurityHealthSystray.exe` 自动加锁防误杀）。
 - **🔍 权威双模式扫描**
-  - **极速扫描**（`-a lts`）：秒级扫描登录自启、计划任务与 Windows 服务，并补充枚举 `HKCU\...\AppModel\SystemAppData` 中的现代 Microsoft Store 应用。
+  - **极速扫描**（`-a lts`）：秒级扫描登录自启、计划任务与 Windows 服务，并补充枚举 `HKCU\...\AppModel\SystemAppData` 中的现代 Microsoft Store 应用及 `AppxManifest.xml` 显示名称与高清 PNG 图标。
   - **深度扫描**（`-a *`）：扩展至浏览器加载项、Shell 扩展、Winlogon、Image Hijacks 等全量自启点。
-- **🎯 智能降噪与快速决策**
-  - **应用 / 进程分离**：顶部主视图直接切换 **「应用程序」**、**「后台进程与服务」**、**「全部」**，默认聚焦直观应用。
-  - **自动推荐标签**：自动标识 **`残留失效 · 建议关闭`**（文件已丢失）、**`建议关闭`**（第三方自动更新 / 遥测上报 / 游戏启动器）、**`按需自选`**、**`建议保留`**（安全软件 / 输入法 / 显卡声卡驱动伴侣）。
-  - **高效检索**：支持 **A–Z / 中文 / `#` 首字母索引**、5 种排序模式、**按厂商分组折叠** 与 **列表 / 卡片双视图**。
+- **🎯 Quiet Mica 极简导航与智能决策**
+  - **6 分区安静侧边栏**：聚焦 **「当前托盘」**、**「建议清理」**、**「应用程序」**、**「后台进程」**、**「防复活守护」** 与 **「撤销历史」**；列表项默认单行精简展示原因，点击展开完整路径与数字签名（渐进式披露）。
+  - **自动推荐标签**：自动标识 **`残留失效`**（目标文件已丢失）、**`建议关闭`**（第三方自动更新 / 遥测上报 / 常见启动器）、**`按需`**、**`建议保留`**（安全软件 / 输入法 / 硬件伴侣），且「建议清理」自动过滤不可修改的系统保护项。
+  - **高效检索**：支持搜索框实时过滤、**A–Z / 中文 / `#` 首字母索引**、5 种排序模式与 **按厂商折叠分组**。
 - **🛡️ 安全防护与无损机制**
-  - **关键入口保护锁**：自动锁定 `.sys` 内核驱动与 `Winlogon\Shell`、`UserInit`、`SafeBoot\AlternateShell` 等系统登录核心项，防止误操作导致蓝屏或无法进桌面。
-  - **渐进式 UAC 权限**：默认以标准权限启动即可管理用户级自启项与商店应用；修改 `HKLM`、系统服务、计划任务或注册守护任务遇 `ACCESS_DENIED` 时提供 **一键以管理员身份重启**。
+  - **关键入口保护锁**：自动锁定 `.sys` 内核驱动、`Winlogon\Shell` / `UserInit` 以及 `\Microsoft\Windows\UpdateOrchestrator\` 等受 `SYSTEM`/TrustedInstaller 权限锁定的核心系统计划任务。
+  - **兼容非标准注册表键值**：支持并保留部分第三方软件写入的带尾随空格注册表键名（如 `Autodesk Genuine Service `、`NVIDIA Broadcast `），避免禁用或恢复时发生 `os error 2`。
+  - **渐进式 UAC 权限与本地编码解析**：标准权限即可管理用户级自启项；遇 `ACCESS_DENIED` 时自动按 Windows `CP_OEMCP`/`CP_ACP` 解码中文提示（告别乱码）并提供 **一键以管理员身份重启**。
 - **🔄 开机静默防复活（CleanerGuard）**
   - 主程序本身**从不**开机自启、**不**驻留系统托盘。
-  - 开启防复活后，注册一条 `AtLogOn` + `HighestAvailable` 权限的 Windows 计划任务 `\StartupCleanerGuard`，登录时无黑框拉起 `CleanerGuard.exe`（仅 **322.5 KB**），毫秒级直检黑名单并压制更新复活项后立即退出。
+  - 开启防复活后，注册一条 `AtLogOn` + `HighestAvailable` 权限的 Windows 计划任务 `\StartupCleanerGuard`，登录时无黑框拉起 `CleanerGuard.exe`（仅 **326 KB**），毫秒级直检黑名单并压制更新复活项后立即退出。
 
 ---
 
@@ -127,21 +139,26 @@ littleStartupManagement/
 │   ├── capabilities/             # Tauri v2 Sidecar 权限白名单
 │   ├── binaries/                 # autorunsc / CleanerGuard Sidecar 目录
 │   └── src/
-│       ├── scanner.rs            # Sidecar 静默调用、UTF-16 解码、CSV 反序列化、UWP 枚举
+│       ├── scanner.rs            # Sidecar 静默调用、UTF-16 解码、去重、UWP / Copilot 枚举
+│       ├── tray.rs               # Win11 托盘图标与运行进程交集、4 级启动项关联与安全退出
 │       ├── icon.rs               # Win32 SHGetFileInfoW + GetDIBits 图标提取与缓存
 │       ├── privilege.rs          # TokenElevation 权限检测与 ShellExecuteW("runas") 提权
-│       └── lib.rs                # 暴露 13 个 IPC 命令
+│       └── lib.rs                # 暴露 15 个 IPC 命令
 ├── src/                          # React 19 + TypeScript + Tailwind CSS v4 前端
+│   ├── App.tsx                   # Quiet Mica 6 分区侧边栏主工作区
+│   └── components/
+│       ├── TrayView.tsx          # 实时任务栏托盘所见即所得视图
+│       └── StartupCard.tsx       # 极简启动项行与渐进式详情展开
 ├── .github/workflows/ci.yml      # Windows CI 自动构建与单元测试
 └── scripts/fetch-sidecar.ps1     # 自动下载微软官方 Autoruns.zip 并生成双架构 Sidecar
 ```
 
 ```mermaid
 flowchart LR
-    UI["src/ (React 19 + Tailwind v4)"] <-->|"Tauri IPC"| Backend["src-tauri/ (Scanner & Icon)"]
+    UI["src/ (React 19 + TrayView)"] <-->|"Tauri IPC (15 cmds)"| Backend["src-tauri/ (Scanner, Tray & Icon)"]
     Backend -->|"spawn + raw_out"| Autorunsc["autorunsc Sidecar"]
     Backend --> Engine["core-engine/ (Disabler & Storage)"]
-    Guard["CleanerGuard.exe (322 KB)"] --> Engine
+    Guard["CleanerGuard.exe (326 KB)"] --> Engine
     Task["Windows 计划任务 (AtLogOn / HighestAvailable)"] -->|"--data-dir"| Guard
 ```
 
@@ -177,11 +194,23 @@ flowchart LR
 </details>
 
 <details>
-<summary><b>📌 细节 3：<code>CleanerGuard.exe</code> 秒级直检与 UAC 提权路径防分裂</b></summary>
+<summary><b>📌 细节 3：<code>CleanerGuard.exe</code> 秒级直检、CP936 控制台解码与尾随空格键值兼容</b></summary>
 
-- `CleanerGuard.exe` 编译为 `#![windows_subsystem = "windows"]`，仅引入最小化 Win32 特性，Release 体积 **330,240 bytes（~322.5 KB）**。
-- 开机巡检直接按黑名单类型直查注册表键值、启动目录文件、`sc` / `schtasks` 状态（无需启动耗时的 `autorunsc`），实机单次巡检与拦截耗时仅 **~11 ms**。
+- `CleanerGuard.exe` 编译为 `#![windows_subsystem = "windows"]`，Release 体积仅 **333,824 bytes（~326 KB）**。
+- 开机巡检直接按黑名单类型直查注册表键值、启动目录文件、`sc` / `schtasks` 状态（无需启动耗时的 `autorunsc`），实机单次巡检与拦截通常在 **10–20 ms** 内完成。
 - 注册 `\StartupCleanerGuard` 时在 `<Arguments>` 中显式传递 `--data-dir "<AppDataPath>"`，确保标准用户与提权管理员账户读写同一份黑名单与操作日志。
+- [disabler.rs](core-engine/src/disabler.rs) 通过 `Win32_Globalization::MultiByteToWideChar`（`CP_OEMCP` / `CP_ACP`）正确解码中文 Windows 下 `schtasks.exe` 与 `sc.exe` 的报错文本，并通过 `resolve_registry_value` 在精确查找未命中时按 `trim()` 忽略大小写回退匹配真实的注册表键名，兼容诸如 `Autodesk Genuine Service `、`NVIDIA Broadcast ` 等带尾随空格键值。
+
+</details>
+
+<details>
+<summary><b>📌 细节 4：Windows 11 实时系统托盘映射与 4 级启动项关联（<code>tray.rs</code>）</b></summary>
+
+[tray.rs](src-tauri/src/tray.rs) 通过注册表与 Win32 进程快照交叉关联实现“所见即所得”的托盘视图：
+1. 读取 `HKCU\Control Panel\NotifyIconSettings` 各子项 `ExecutablePath`、`InitialTooltip`、`IsPromoted`，并将 `{GUID}\...` KnownFolder 前缀（如 `{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}` → `ProgramFiles(x86)`）展开为真实磁盘路径。
+2. 调用 `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` + `QueryFullProcessImageNameW` 获取当前所有活跃进程的完整路径与 PID 列表，与托盘记录求交集，精准过滤出此时此刻仍在托盘区运行的应用。
+3. 通过 4 级启发式策略关联全量自启项：**① 精确 `.exe` / 命令行匹配** → **② Copilot / UWP 包桥接**（如将 `copilotapp.exe` 精准关联至 UWP `Microsoft.MicrosoftOfficeHub` 自启任务） → **③ 同专有安装目录关联** → **④ 进程名/显示名模糊匹配**。
+4. 点击「退出托盘」时仅针对用户确认的非受保护托盘路径全部活跃 PID 执行 `TerminateProcess`，自动跳过 `explorer.exe`、`SecurityHealthSystray.exe` 等系统关键进程。
 
 </details>
 

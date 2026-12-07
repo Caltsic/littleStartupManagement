@@ -1,6 +1,7 @@
 pub mod icon;
 pub mod privilege;
 pub mod scanner;
+pub mod tray;
 
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -9,7 +10,7 @@ use std::process::Command;
 use core_engine::disabler::CREATE_NO_WINDOW;
 use core_engine::{
     disabler, guard_task, storage, BackupRecord, BlacklistEntry, GuardRunReport, GuardStatus,
-    ScanMode, ScanSummary, StartupItem,
+    ScanMode, ScanSummary, StartupItem, TrayAppItem,
 };
 
 fn resolve_guard_exe_path() -> Option<PathBuf> {
@@ -212,6 +213,25 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
     privilege::reveal_in_explorer(&path)
 }
 
+#[tauri::command]
+async fn get_live_tray_apps(
+    startup_items: Option<Vec<StartupItem>>,
+) -> Result<Vec<TrayAppItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let items = startup_items.unwrap_or_else(scanner::scan_uwp_startup_items);
+        tray::scan_live_tray_apps(&items)
+    })
+    .await
+    .map_err(|e| format!("后台任务异常: {e}"))
+}
+
+#[tauri::command]
+async fn terminate_tray_process(exe_path: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || tray::terminate_process_by_path(&exe_path))
+        .await
+        .map_err(|e| format!("后台任务异常: {e}"))?
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -229,6 +249,8 @@ pub fn run() {
             get_privilege_status,
             relaunch_as_admin,
             reveal_in_explorer,
+            get_live_tray_apps,
+            terminate_tray_process,
         ])
         .run(tauri::generate_context!())
         .expect("error while running StartupCleaner");

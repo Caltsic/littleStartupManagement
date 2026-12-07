@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
-use crate::disabler::{disable_item, is_item_resurrected, DisablerError, CREATE_NO_WINDOW};
+use crate::disabler::{
+    decode_console_bytes, disable_item, is_item_resurrected, DisablerError, CREATE_NO_WINDOW,
+};
 use crate::models::{GuardRunReport, GuardStatus, RiskLevel, StartupItem};
 use crate::storage::{self, now_unix_secs};
 
@@ -128,8 +130,8 @@ pub fn register_guard_task(guard_exe_path: &Path, data_dir: &Path) -> Result<(),
     if !output.status.success() {
         let msg = format!(
             "{} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            decode_console_bytes(&output.stdout),
+            decode_console_bytes(&output.stderr)
         );
         if msg.to_ascii_lowercase().contains("access is denied")
             || msg.contains("拒绝访问")
@@ -157,8 +159,8 @@ pub fn unregister_guard_task() -> Result<(), DisablerError> {
     if !output.status.success() {
         let msg = format!(
             "{} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            decode_console_bytes(&output.stdout),
+            decode_console_bytes(&output.stderr)
         );
         if msg.to_ascii_lowercase().contains("access is denied")
             || msg.contains("拒绝访问")
@@ -198,6 +200,7 @@ pub fn run_guard_cycle(data_dir: &Path) -> GuardRunReport {
             publisher: entry.publisher.clone(),
             signer: String::new(),
             is_verified_microsoft: false,
+            is_system_microsoft: false,
             file_missing: false,
             image_path: entry.image_path.clone(),
             launch_string: String::new(),

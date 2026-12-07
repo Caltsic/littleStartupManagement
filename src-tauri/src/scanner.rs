@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use core_engine::{
-    assess_risk, assess_triage, storage, CleanupAdvice, ItemGroup, ScanMode, ScanSummary,
-    StartupCategory, StartupItem,
+    assess_risk, assess_triage, is_consumer_microsoft_app, is_windows_system_task_path, storage,
+    CleanupAdvice, ItemGroup, ScanMode, ScanSummary, StartupCategory, StartupItem,
 };
 use encoding_rs::{UTF_16BE, UTF_16LE};
 use serde::Deserialize;
@@ -13,6 +16,7 @@ use winreg::enums::HKEY_CURRENT_USER;
 use winreg::RegKey;
 
 use crate::icon::{clean_executable_path, get_icon_data_url};
+use crate::tray;
 
 /// Builds the silent `autorunsc` CLI arguments for the selected scan mode.
 ///
@@ -127,12 +131,17 @@ pub fn parse_autorunsc_csv(csv_text: &str) -> Result<Vec<StartupItem>, String> {
         let raw_image = row.image_path.trim();
         let file_missing = raw_image.to_ascii_lowercase().starts_with("file not found:");
         let cleaned_path = clean_executable_path(raw_image).unwrap_or_default();
+        let is_os_microsoft_task =
+            category == StartupCategory::ScheduledTask && is_windows_system_task_path(&name);
+        let effective_microsoft = is_verified_microsoft || is_os_microsoft_task;
+        let is_system_microsoft = effective_microsoft
+            && !is_consumer_microsoft_app(&name, &entry_location, &cleaned_path);
         let publisher = clean_publisher(&row.publisher);
         let description = row.description.trim().to_string();
         let launch_string = row.launch_string.trim().to_string();
 
         let (risk_level, risk_reason, can_disable) =
-            assess_risk(category, &entry_location, &name, is_verified_microsoft);
+            assess_risk(category, &entry_location, &name, effective_microsoft);
         let (advice, tags, advice_reason) = assess_triage(
             category,
             &entry_location,
@@ -141,7 +150,7 @@ pub fn parse_autorunsc_csv(csv_text: &str) -> Result<Vec<StartupItem>, String> {
             &publisher,
             &cleaned_path,
             &launch_string,
-            is_verified_microsoft,
+            effective_microsoft,
             file_missing,
             risk_level,
         );
@@ -158,7 +167,8 @@ pub fn parse_autorunsc_csv(csv_text: &str) -> Result<Vec<StartupItem>, String> {
             description,
             publisher,
             signer,
-            is_verified_microsoft,
+            is_verified_microsoft: effective_microsoft,
+            is_system_microsoft,
             file_missing,
             image_path: cleaned_path,
             launch_string,
@@ -173,7 +183,37 @@ pub fn parse_autorunsc_csv(csv_text: &str) -> Result<Vec<StartupItem>, String> {
         });
     }
 
-    Ok(items)
+    Ok(deduplicate_items(items))
+}
+
+fn item_priority(item: &StartupItem) -> (bool, bool, bool, bool) {
+    (
+        item.enabled,
+        !item.file_missing,
+        !item.image_path.is_empty(),
+        !item.signer.is_empty(),
+    )
+}
+
+/// Deduplicates startup entries by `id` (which is derived from normalized `entry_location` + `name`).
+/// Keeps the highest-priority entry when `autorunsc` emits duplicates across active/disabled keys or multi-action tasks.
+fn deduplicate_items(items: Vec<StartupItem>) -> Vec<StartupItem> {
+    let mut index_by_id: HashMap<String, usize> = HashMap::with_capacity(items.len());
+    let mut result: Vec<StartupItem> = Vec::with_capacity(items.len());
+
+    for item in items {
+        if let Some(&idx) = index_by_id.get(&item.id) {
+            if item_priority(&item) > item_priority(&result[idx]) {
+                result[idx] = item;
+            }
+        } else {
+            let idx = result.len();
+            index_by_id.insert(item.id.clone(), idx);
+            result.push(item);
+        }
+    }
+
+    result
 }
 
 fn find_csv_header_offset(text: &str) -> Option<usize> {
@@ -186,6 +226,101 @@ fn find_csv_header_offset(text: &str) -> Option<usize> {
         offset += line.len();
     }
     None
+}
+
+fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    let val = xml[start..end].trim().trim_matches('"').trim();
+    if val.is_empty() || val.to_ascii_lowercase().starts_with("ms-resource:") {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = xml.find(&needle)? + needle.len();
+    let end = xml[start..].find('"')? + start;
+    let val = xml[start..end].trim();
+    if val.is_empty() || val.to_ascii_lowercase().starts_with("ms-resource:") {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn resolve_appx_logo_data_url(install_root: &Path, relative_logo: &str) -> Option<String> {
+    let rel = relative_logo.trim().replace('/', "\\");
+    let raw_target = install_root.join(&rel);
+    let mut candidates: Vec<PathBuf> = vec![raw_target.clone()];
+
+    if let (Some(parent), Some(stem), Some(ext)) = (
+        raw_target.parent(),
+        raw_target.file_stem().and_then(|s| s.to_str()),
+        raw_target.extension().and_then(|s| s.to_str()),
+    ) {
+        for suffix in [
+            "scale-200",
+            "scale-150",
+            "scale-125",
+            "scale-100",
+            "targetsize-48",
+            "targetsize-32",
+        ] {
+            candidates.push(parent.join(format!("{stem}.{suffix}.{ext}")));
+        }
+        // Fallback: scan directory for scaled variants if named differently
+        if let Ok(entries) = fs::read_dir(parent) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                    if fname.starts_with(stem)
+                        && fname.to_ascii_lowercase().ends_with(".png")
+                    {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    for cand in candidates {
+        if cand.is_file() {
+            if let Ok(bytes) = fs::read(&cand) {
+                if bytes.starts_with(b"\x89PNG") {
+                    return Some(format!("data:image/png;base64,{}", STANDARD.encode(&bytes)));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_appx_manifest_metadata(
+    install_root: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    if install_root.trim().is_empty() {
+        return (None, None, None);
+    }
+    let root = Path::new(install_root);
+    let manifest_path = root.join("AppxManifest.xml");
+    let Ok(xml) = fs::read_to_string(&manifest_path) else {
+        return (None, None, None);
+    };
+
+    let display_name = extract_xml_tag_value(&xml, "DisplayName")
+        .or_else(|| extract_xml_attr(&xml, "DisplayName"));
+    let logo_data_url = extract_xml_tag_value(&xml, "Logo")
+        .or_else(|| extract_xml_attr(&xml, "Square150x150Logo"))
+        .or_else(|| extract_xml_attr(&xml, "Square44x44Logo"))
+        .and_then(|rel| resolve_appx_logo_data_url(root, &rel));
+    let executable = extract_xml_attr(&xml, "Executable");
+
+    (display_name, logo_data_url, executable)
 }
 
 /// Supplements `autorunsc` with UWP `StartupTask` entries stored under `SystemAppData`.
@@ -224,13 +359,6 @@ pub fn scan_uwp_startup_items() -> Vec<StartupItem> {
                 .next()
                 .unwrap_or(&pkg_name)
                 .to_string();
-            let display_name = if task_id.eq_ignore_ascii_case("StartupTask")
-                || task_id.eq_ignore_ascii_case(&short_pkg_name)
-            {
-                short_pkg_name.clone()
-            } else {
-                format!("{short_pkg_name} ({task_id})")
-            };
 
             let pkg_prefix = pkg_name.split('_').next().unwrap_or(&pkg_name);
             let install_root = package_paths
@@ -238,9 +366,53 @@ pub fn scan_uwp_startup_items() -> Vec<StartupItem> {
                 .cloned()
                 .unwrap_or_default();
 
+            let (manifest_name, manifest_logo, manifest_exe) =
+                read_appx_manifest_metadata(&install_root);
+
+            let resolved_image_path = if !install_root.is_empty() {
+                let root_p = Path::new(&install_root);
+                if let Some(ref exe_rel) = manifest_exe {
+                    let cand = root_p.join(exe_rel);
+                    if cand.is_file() {
+                        cand.to_string_lossy().to_string()
+                    } else {
+                        install_root.clone()
+                    }
+                } else {
+                    let copilot_exe = root_p.join("copilotapp.exe");
+                    if copilot_exe.is_file() {
+                        copilot_exe.to_string_lossy().to_string()
+                    } else {
+                        install_root.clone()
+                    }
+                }
+            } else {
+                String::new()
+            };
+
+            let display_name = if let Some(pretty) = manifest_name {
+                pretty
+            } else if short_pkg_name.eq_ignore_ascii_case("Microsoft.MicrosoftOfficeHub")
+                && resolved_image_path.to_ascii_lowercase().contains("copilot")
+            {
+                "Copilot".to_string()
+            } else if task_id.eq_ignore_ascii_case("StartupTask")
+                || task_id.eq_ignore_ascii_case(&short_pkg_name)
+            {
+                short_pkg_name.clone()
+            } else {
+                format!("{short_pkg_name} ({task_id})")
+            };
+
             let is_verified_microsoft = pkg_name.starts_with("Microsoft.")
                 || pkg_name.starts_with("MicrosoftWindows.")
                 || pkg_name.starts_with("Windows.");
+            let is_system_microsoft = is_verified_microsoft
+                && !is_consumer_microsoft_app(
+                    &display_name,
+                    &entry_location,
+                    &resolved_image_path,
+                );
 
             let publisher = if is_verified_microsoft {
                 "Microsoft Corporation".to_string()
@@ -248,8 +420,11 @@ pub fn scan_uwp_startup_items() -> Vec<StartupItem> {
                 String::new()
             };
 
-            let description = format!("Microsoft Store 应用启动任务 ({pkg_name})");
-            let launch_string = format!("shell:AppsFolder\\{pkg_name}!{task_id}");
+            let description = format!("Microsoft Store 应用 · {short_pkg_name} ({task_id})");
+            let launch_string = match manifest_exe {
+                Some(exe) => format!("shell:AppsFolder\\{pkg_name}!{task_id} [{exe}]"),
+                None => format!("shell:AppsFolder\\{pkg_name}!{task_id}"),
+            };
 
             let (risk_level, risk_reason, can_disable) = assess_risk(
                 StartupCategory::StoreApp,
@@ -263,7 +438,7 @@ pub fn scan_uwp_startup_items() -> Vec<StartupItem> {
                 &display_name,
                 &description,
                 &publisher,
-                &install_root,
+                &resolved_image_path,
                 &launch_string,
                 is_verified_microsoft,
                 false,
@@ -287,10 +462,11 @@ pub fn scan_uwp_startup_items() -> Vec<StartupItem> {
                     "Microsoft Store Package".to_string()
                 },
                 is_verified_microsoft,
+                is_system_microsoft,
                 file_missing: false,
-                image_path: install_root,
+                image_path: resolved_image_path,
                 launch_string,
-                icon_base64: None,
+                icon_base64: manifest_logo,
                 risk_level,
                 risk_reason,
                 can_disable,
@@ -328,8 +504,11 @@ fn read_uwp_package_paths(hkcu: &RegKey) -> HashMap<String, String> {
 fn hydrate_icons_and_blacklist(items: &mut [StartupItem], blacklist_ids: &HashSet<String>) {
     for item in items.iter_mut() {
         item.in_blacklist = blacklist_ids.contains(&item.id);
-        // Skip icon extraction for kernel drivers (.sys) to save time since they don't carry app icons
-        if item.category != StartupCategory::Driver && !item.image_path.is_empty() {
+        // Skip icon extraction for kernel drivers (.sys) and StoreApps that already loaded their AppxManifest PNG logo
+        if item.category != StartupCategory::Driver
+            && item.icon_base64.is_none()
+            && !item.image_path.is_empty()
+        {
             item.icon_base64 = get_icon_data_url(&item.image_path);
         }
     }
@@ -382,20 +561,24 @@ pub async fn scan_with_sidecar(
         ));
     }
 
-    let mut items = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<StartupItem>, String> {
-        let csv_text = decode_autorunsc_bytes(&raw_stdout);
-        let mut parsed = parse_autorunsc_csv(&csv_text)?;
-        parsed.extend(scan_uwp_startup_items());
+    let (mut items, tray_apps) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(Vec<StartupItem>, Vec<core_engine::TrayAppItem>), String> {
+            let csv_text = decode_autorunsc_bytes(&raw_stdout);
+            let mut parsed = parse_autorunsc_csv(&csv_text)?;
+            parsed.extend(scan_uwp_startup_items());
+            let mut parsed = deduplicate_items(parsed);
 
-        let data_dir = storage::resolve_data_dir(None);
-        let blacklist_ids: HashSet<String> = storage::load_blacklist(&data_dir)
-            .into_iter()
-            .map(|b| b.item_id)
-            .collect();
+            let data_dir = storage::resolve_data_dir(None);
+            let blacklist_ids: HashSet<String> = storage::load_blacklist(&data_dir)
+                .into_iter()
+                .map(|b| b.item_id)
+                .collect();
 
-        hydrate_icons_and_blacklist(&mut parsed, &blacklist_ids);
-        Ok(parsed)
-    })
+            hydrate_icons_and_blacklist(&mut parsed, &blacklist_ids);
+            let tray_apps = tray::scan_live_tray_apps(&parsed);
+            Ok((parsed, tray_apps))
+        },
+    )
     .await
     .map_err(|e| format!("Background scan worker panicked: {e}"))??;
 
@@ -410,7 +593,7 @@ pub async fn scan_with_sidecar(
     });
 
     let total_count = items.len();
-    let microsoft_count = items.iter().filter(|i| i.is_verified_microsoft).count();
+    let microsoft_count = items.iter().filter(|i| i.is_system_microsoft).count();
     let driver_count = items
         .iter()
         .filter(|i| i.category == StartupCategory::Driver)
@@ -439,6 +622,7 @@ pub async fn scan_with_sidecar(
 
     Ok(ScanSummary {
         items,
+        tray_apps,
         elapsed_ms,
         scan_mode: mode,
         total_count,
@@ -602,5 +786,58 @@ mod tests {
                 "Expected at least 1 startup item from real autorunsc ({mode:?}) scan"
             );
         }
+    }
+
+    #[test]
+    fn uwp_copilot_resolves_display_name_and_exempts_system_filter() {
+        let mut uwp = scan_uwp_startup_items();
+        hydrate_icons_and_blacklist(&mut uwp, &HashSet::new());
+        for item in &uwp {
+            println!(
+                "[uwp_test] name='{}' sys_ms={} logo={} img={}",
+                item.name,
+                item.is_system_microsoft,
+                item.icon_base64.is_some(),
+                item.image_path
+            );
+        }
+        if let Some(copilot) = uwp
+            .iter()
+            .find(|i| i.entry_location.to_ascii_lowercase().contains("microsoftofficehub"))
+        {
+            assert_eq!(copilot.name, "Copilot");
+            assert!(!copilot.is_system_microsoft);
+            assert!(
+                copilot
+                    .icon_base64
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("data:image/png;base64,")),
+                "Expected PNG icon data URL for Copilot"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_csv_deduplicates_duplicate_ids_and_protects_uso_task() {
+        let csv = concat!(
+            "\"Time\",\"Entry Location\",\"Entry\",\"Enabled\",\"Category\",\"Description\",\"Publisher\",\"Image Path\",\"Launch String\",\"Signer\"\n",
+            "\"2026-01-01\",\"HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\",\"Gemini\",\"disabled\",\"Logon\",\"Gemini Launcher\",\"Google LLC\",\"C:\\Users\\Test\\AppData\\Local\\Google\\Gemini\\GeminiAppLauncher.exe\",\"GeminiAppLauncher.exe\",\"(Verified) Google LLC\"\n",
+            "\"2026-01-02\",\"HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\",\"Gemini\",\"enabled\",\"Logon\",\"Gemini Launcher\",\"Google LLC\",\"C:\\Users\\Test\\AppData\\Local\\Google\\Gemini\\GeminiAppLauncher.exe\",\"GeminiAppLauncher.exe\",\"(Verified) Google LLC\"\n",
+            "\"2026-01-01\",\"Task Scheduler\",\"\\Microsoft\\Windows\\UpdateOrchestrator\\USO_UxBroker\",\"enabled\",\"Scheduled Tasks\",\"USO\",\"\",\"File not found: C:\\Windows\\system32\\usoclient.exe\",\"\",\"\"\n"
+        );
+
+        let items = parse_autorunsc_csv(csv).expect("CSV should parse");
+        assert_eq!(items.len(), 2);
+
+        let gemini = items.iter().find(|i| i.name == "Gemini").unwrap();
+        assert!(gemini.enabled);
+
+        let uso = items
+            .iter()
+            .find(|i| i.name == r"\Microsoft\Windows\UpdateOrchestrator\USO_UxBroker")
+            .unwrap();
+        assert!(uso.is_system_microsoft);
+        assert_eq!(uso.risk_level, core_engine::RiskLevel::SystemProtected);
+        assert!(!uso.can_disable);
     }
 }

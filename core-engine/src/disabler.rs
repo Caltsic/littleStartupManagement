@@ -7,6 +7,9 @@ use std::process::Command;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use thiserror::Error;
 use windows::core::PCWSTR;
+use windows::Win32::Globalization::{
+    MultiByteToWideChar, CP_ACP, CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
+};
 use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
 use winreg::enums::{RegType, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::{RegKey, RegValue};
@@ -242,6 +245,16 @@ fn startup_approved_folder_location(folder_path: &Path) -> Option<(&'static str,
     }
 }
 
+fn resolve_registry_value(key: &RegKey, expected_name: &str) -> Option<(String, RegValue)> {
+    if let Ok(val) = key.get_raw_value(expected_name) {
+        return Some((expected_name.to_string(), val));
+    }
+    let expected_trimmed = expected_name.trim();
+    key.enum_values().flatten().find(|(actual_name, _)| {
+        actual_name.trim().eq_ignore_ascii_case(expected_trimmed)
+    })
+}
+
 fn is_startup_approved_disabled(hive: &str, subkey: &str, value_name: &str) -> bool {
     let Some(root) = open_hive_predef(hive) else {
         return false;
@@ -249,7 +262,7 @@ fn is_startup_approved_disabled(hive: &str, subkey: &str, value_name: &str) -> b
     let Ok(key) = root.open_subkey_with_flags(subkey, KEY_READ) else {
         return false;
     };
-    let Ok(raw) = key.get_raw_value(value_name) else {
+    let Some((_, raw)) = resolve_registry_value(&key, value_name) else {
         return false;
     };
     raw.bytes.first().copied().is_some_and(|b| b != 0x02 && b != 0x06)
@@ -262,7 +275,7 @@ fn normalize_startup_approved(hive: &str, subkey: &str, value_name: &str) {
     let Ok(key) = root.open_subkey_with_flags(subkey, KEY_READ | KEY_WRITE) else {
         return;
     };
-    let Ok(mut raw) = key.get_raw_value(value_name) else {
+    let Some((actual_name, mut raw)) = resolve_registry_value(&key, value_name) else {
         return;
     };
     if raw.bytes.is_empty() {
@@ -272,7 +285,7 @@ fn normalize_startup_approved(hive: &str, subkey: &str, value_name: &str) {
     for byte in raw.bytes.iter_mut().skip(4).take(8) {
         *byte = 0;
     }
-    let _ = key.set_raw_value(value_name, &raw);
+    let _ = key.set_raw_value(&actual_name, &raw);
 }
 
 fn run_hidden_command(program: &str, args: &[&str]) -> Result<std::process::Output, DisablerError> {
@@ -283,7 +296,27 @@ fn run_hidden_command(program: &str, args: &[&str]) -> Result<std::process::Outp
         .map_err(|e| map_io_error(e, program))
 }
 
-fn decode_console_bytes(bytes: &[u8]) -> String {
+fn decode_codepage(bytes: &[u8], codepage: u32) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+    let required = unsafe { MultiByteToWideChar(codepage, flags, bytes, None) };
+    if required <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; required as usize];
+    let written = unsafe { MultiByteToWideChar(codepage, flags, bytes, Some(&mut wide)) };
+    if written <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&wide[..written as usize]))
+}
+
+pub(crate) fn decode_console_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
     if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
@@ -291,7 +324,15 @@ fn decode_console_bytes(bytes: &[u8]) -> String {
             .collect();
         return String::from_utf16_lossy(&units);
     }
-    String::from_utf8_lossy(bytes).into_owned()
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    decode_codepage(bytes, CP_OEMCP)
+        .or_else(|| decode_codepage(bytes, CP_ACP))
+        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
 fn command_error_from_output(program: &str, output: &std::process::Output) -> DisablerError {
@@ -380,9 +421,8 @@ fn disable_registry_run(
         .open_subkey_with_flags(subkey, KEY_READ | KEY_WRITE)
         .map_err(|e| map_io_error(e, &format!(r"{hive}\{subkey}")))?;
 
-    let raw_val = parent
-        .get_raw_value(value_name)
-        .map_err(|e| map_io_error(e, value_name))?;
+    let (actual_name, raw_val) = resolve_registry_value(&parent, value_name)
+        .ok_or_else(|| DisablerError::NotFound(format!("{value_name}: 注册表键值不存在")))?;
 
     let disabled_subkey = format!(r"{subkey}\AutorunsDisabled");
     let (disabled_key, _) = root
@@ -390,17 +430,17 @@ fn disable_registry_run(
         .map_err(|e| map_io_error(e, &disabled_subkey))?;
 
     disabled_key
-        .set_raw_value(value_name, &raw_val)
+        .set_raw_value(&actual_name, &raw_val)
         .map_err(|e| map_io_error(e, &disabled_subkey))?;
 
     parent
-        .delete_value(value_name)
-        .map_err(|e| map_io_error(e, value_name))?;
+        .delete_value(&actual_name)
+        .map_err(|e| map_io_error(e, &actual_name))?;
 
     let payload = RestorePayload::RegistryRun {
         hive: hive.to_string(),
         subkey: subkey.to_string(),
-        value_name: value_name.to_string(),
+        value_name: actual_name,
         reg_type: reg_type_to_u32(raw_val.vtype),
         raw_bytes_b64: STANDARD.encode(&raw_val.bytes),
     };
@@ -622,18 +662,20 @@ fn restore_registry_run_direct(
     let disabled_subkey = format!(r"{subkey}\AutorunsDisabled");
     let mut restored_bytes = Vec::new();
     let mut restored_type = 1u32;
+    let mut restored_name = value_name.to_string();
 
     if let Ok(disabled_key) = root.open_subkey_with_flags(&disabled_subkey, KEY_READ | KEY_WRITE) {
-        if let Ok(raw_val) = disabled_key.get_raw_value(value_name) {
+        if let Some((actual_name, raw_val)) = resolve_registry_value(&disabled_key, value_name) {
             let parent = root
                 .open_subkey_with_flags(subkey, KEY_READ | KEY_WRITE)
                 .map_err(|e| map_io_error(e, subkey))?;
             parent
-                .set_raw_value(value_name, &raw_val)
-                .map_err(|e| map_io_error(e, value_name))?;
-            let _ = disabled_key.delete_value(value_name);
+                .set_raw_value(&actual_name, &raw_val)
+                .map_err(|e| map_io_error(e, &actual_name))?;
+            let _ = disabled_key.delete_value(&actual_name);
             restored_bytes = raw_val.bytes;
             restored_type = reg_type_to_u32(raw_val.vtype);
+            restored_name = actual_name;
         }
         // Clean up empty AutorunsDisabled subkey if no values remain
         if disabled_key.enum_values().next().is_none() {
@@ -642,13 +684,13 @@ fn restore_registry_run_direct(
     }
 
     if let Some((sa_hive, sa_subkey)) = startup_approved_location(hive, subkey) {
-        normalize_startup_approved(sa_hive, sa_subkey, value_name);
+        normalize_startup_approved(sa_hive, sa_subkey, &restored_name);
     }
 
     Ok(RestorePayload::RegistryRun {
         hive: hive.to_string(),
         subkey: subkey.to_string(),
-        value_name: value_name.to_string(),
+        value_name: restored_name,
         reg_type: restored_type,
         raw_bytes_b64: STANDARD.encode(restored_bytes),
     })
@@ -700,15 +742,19 @@ fn execute_restore_payload(payload: &RestorePayload) -> Result<(), DisablerError
 
             let disabled_subkey = format!(r"{subkey}\AutorunsDisabled");
             let mut moved = false;
+            let mut restored_name = value_name.to_string();
 
             if let Ok(disabled_key) =
                 root.open_subkey_with_flags(&disabled_subkey, KEY_READ | KEY_WRITE)
             {
-                if let Ok(raw_val) = disabled_key.get_raw_value(value_name) {
+                if let Some((actual_name, raw_val)) =
+                    resolve_registry_value(&disabled_key, value_name)
+                {
                     parent
-                        .set_raw_value(value_name, &raw_val)
-                        .map_err(|e| map_io_error(e, value_name))?;
-                    let _ = disabled_key.delete_value(value_name);
+                        .set_raw_value(&actual_name, &raw_val)
+                        .map_err(|e| map_io_error(e, &actual_name))?;
+                    let _ = disabled_key.delete_value(&actual_name);
+                    restored_name = actual_name;
                     moved = true;
                 }
                 if disabled_key.enum_values().next().is_none() {
@@ -723,12 +769,12 @@ fn execute_restore_payload(payload: &RestorePayload) -> Result<(), DisablerError
                     vtype: u32_to_reg_type(*reg_type),
                 };
                 parent
-                    .set_raw_value(value_name, &reg_val)
-                    .map_err(|e| map_io_error(e, value_name))?;
+                    .set_raw_value(&restored_name, &reg_val)
+                    .map_err(|e| map_io_error(e, &restored_name))?;
             }
 
             if let Some((sa_hive, sa_subkey)) = startup_approved_location(hive, subkey) {
-                normalize_startup_approved(sa_hive, sa_subkey, value_name);
+                normalize_startup_approved(sa_hive, sa_subkey, &restored_name);
             }
             Ok(())
         }
@@ -825,6 +871,7 @@ pub fn undo_record(record_id: &str, data_dir: &Path) -> Result<Vec<BackupRecord>
                 publisher: String::new(),
                 signer: String::new(),
                 is_verified_microsoft: false,
+                is_system_microsoft: false,
                 file_missing: false,
                 image_path: String::new(),
                 launch_string: String::new(),
@@ -855,11 +902,11 @@ pub fn is_item_resurrected(entry: &BlacklistEntry) -> bool {
                 let Ok(key) = root.open_subkey_with_flags(&subkey, KEY_READ) else {
                     return false;
                 };
-                if key.get_raw_value(&entry.name).is_err() {
+                let Some((actual_name, _)) = resolve_registry_value(&key, &entry.name) else {
                     return false;
-                }
+                };
                 if let Some((sa_hive, sa_subkey)) = startup_approved_location(&hive, &subkey) {
-                    if is_startup_approved_disabled(sa_hive, sa_subkey, &entry.name) {
+                    if is_startup_approved_disabled(sa_hive, sa_subkey, &actual_name) {
                         return false;
                     }
                 }
@@ -941,6 +988,7 @@ mod tests {
             publisher: String::new(),
             signer: String::new(),
             is_verified_microsoft: false,
+            is_system_microsoft: false,
             file_missing: false,
             image_path: r"C:\Mock\app.exe".to_string(),
             launch_string: String::new(),
@@ -999,6 +1047,7 @@ mod tests {
             publisher: String::new(),
             signer: String::new(),
             is_verified_microsoft: false,
+            is_system_microsoft: false,
             file_missing: false,
             image_path: shortcut.to_string_lossy().to_string(),
             launch_string: String::new(),
@@ -1059,6 +1108,7 @@ mod tests {
             publisher: String::new(),
             signer: String::new(),
             is_verified_microsoft: true,
+            is_system_microsoft: true,
             file_missing: false,
             image_path: String::new(),
             launch_string: String::new(),
@@ -1075,5 +1125,103 @@ mod tests {
         let err = disable_item(&driver, &data_dir, "test").unwrap_err();
         assert!(matches!(err, DisablerError::ProtectedItem(_)));
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn registry_run_trailing_space_value_name_disable_restore_and_guard() {
+        let test_subkey = format!(
+            r"Software\StartupCleanerTestTrailing_{}",
+            std::process::id()
+        );
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu.create_subkey(&test_subkey).unwrap();
+        key.set_value(
+            "Autodesk Genuine Service ",
+            &r"C:\Program Files\Autodesk\GenuineService.exe",
+        )
+        .unwrap();
+
+        let data_dir = temp_data_dir("reg_trailing");
+        let entry_location = format!(r"HKCU\{test_subkey}");
+        let item = StartupItem {
+            id: StartupItem::compute_id(&entry_location, "Autodesk Genuine Service"),
+            name: "Autodesk Genuine Service".to_string(),
+            enabled: true,
+            category: StartupCategory::BootLogon,
+            item_group: StartupCategory::BootLogon.group(),
+            category_label: "开机自启".to_string(),
+            raw_category: "Logon".to_string(),
+            entry_location: entry_location.clone(),
+            description: String::new(),
+            publisher: "Autodesk".to_string(),
+            signer: String::new(),
+            is_verified_microsoft: false,
+            is_system_microsoft: false,
+            file_missing: false,
+            image_path: r"C:\Program Files\Autodesk\GenuineService.exe".to_string(),
+            launch_string: String::new(),
+            icon_base64: None,
+            risk_level: RiskLevel::Safe,
+            risk_reason: None,
+            can_disable: true,
+            in_blacklist: true,
+            advice: CleanupAdvice::Optional,
+            advice_reason: None,
+            tags: Vec::new(),
+        };
+
+        let bl_entry = BlacklistEntry {
+            item_id: item.id.clone(),
+            name: item.name.clone(),
+            category: item.category,
+            entry_location: entry_location.clone(),
+            image_path: item.image_path.clone(),
+            publisher: item.publisher.clone(),
+            added_at_unix: now_unix_secs(),
+        };
+
+        // Guard detects trailing-space value in Run
+        assert!(is_item_resurrected(&bl_entry));
+
+        // Disable finds "Autodesk Genuine Service " and preserves exact key name
+        let rec = disable_item(&item, &data_dir, "test")
+            .expect("disable with trimmed name should match trailing-space registry value");
+        let reopened = hkcu.open_subkey(&test_subkey).unwrap();
+        assert!(reopened.get_raw_value("Autodesk Genuine Service ").is_err());
+        let disabled_sub = hkcu
+            .open_subkey(format!(r"{test_subkey}\AutorunsDisabled"))
+            .unwrap();
+        assert!(disabled_sub.get_raw_value("Autodesk Genuine Service ").is_ok());
+        assert!(!is_item_resurrected(&bl_entry));
+
+        // Undo restores exact "Autodesk Genuine Service " value
+        let history = undo_record(&rec.record_id, &data_dir).expect("undo should succeed");
+        assert!(history[0].reverted);
+        let restored: String = reopened.get_value("Autodesk Genuine Service ").unwrap();
+        assert_eq!(restored, r"C:\Program Files\Autodesk\GenuineService.exe");
+
+        let _ = hkcu.delete_subkey_all(&test_subkey);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn decode_console_bytes_decodes_cp936_and_detects_access_denied() {
+        // GBK bytes for "错误: 拒绝访问。"
+        let gbk = [
+            0xB4, 0xED, 0xCE, 0xF3, 0x3A, 0x20, 0xBE, 0xDC, 0xBE, 0xF8, 0xB7, 0xC3, 0xCE, 0xCA,
+            0xA1, 0xA3,
+        ];
+        assert_eq!(decode_codepage(&gbk, 936).as_deref(), Some("错误: 拒绝访问。"));
+
+        // UTF-8 & UTF-16 LE remain intact
+        assert_eq!(
+            decode_console_bytes("错误: 拒绝访问。".as_bytes()),
+            "错误: 拒绝访问。"
+        );
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "Access Denied".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_console_bytes(&utf16), "Access Denied");
     }
 }

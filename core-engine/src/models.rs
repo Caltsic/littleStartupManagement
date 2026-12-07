@@ -100,11 +100,38 @@ pub enum CleanupAdvice {
     KeepRecommended,
 }
 
+/// Returns `true` when a Scheduled Task path belongs to Windows built-in OS folders.
+pub fn is_windows_system_task_path(task_name: &str) -> bool {
+    let lower = task_name.trim().to_ascii_lowercase();
+    lower.starts_with(r"\microsoft\windows\")
+        || lower.starts_with(r"\microsoft\windows defender\")
+        || lower.starts_with(r"\microsoft\xblgamesave\")
+}
+
+/// Returns `true` when a Scheduled Task path lives under Windows `SYSTEM` / TrustedInstaller
+/// locked namespaces that even Administrators cannot toggle via `schtasks`.
+pub fn is_system_locked_task_path(task_name: &str) -> bool {
+    let lower = task_name.trim().to_ascii_lowercase();
+    const LOCKED_PREFIXES: &[&str] = &[
+        r"\microsoft\windows\updateorchestrator\",
+        r"\microsoft\windows\windowsupdate\",
+        r"\microsoft\windows\waasmedic\",
+        r"\microsoft\windows\servicing\",
+        r"\microsoft\windows\windows defender\",
+        r"\microsoft\windows\exploitguard\",
+        r"\microsoft\windows\bitlocker\",
+        r"\microsoft\windows\tpm\",
+        r"\microsoft\windows\systemrestore\",
+        r"\microsoft\windows\flighting\",
+    ];
+    LOCKED_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
 /// Evaluates whether a startup entry can be safely disabled and why.
 pub fn assess_risk(
     category: StartupCategory,
     entry_location: &str,
-    _name: &str,
+    name: &str,
     is_verified_microsoft: bool,
 ) -> (RiskLevel, Option<String>, bool) {
     let loc = entry_location.trim().to_ascii_lowercase();
@@ -147,6 +174,14 @@ pub fn assess_risk(
         );
     }
 
+    if category == StartupCategory::ScheduledTask && is_system_locked_task_path(name) {
+        return (
+            RiskLevel::SystemProtected,
+            Some("Windows 核心系统计划任务，受 SYSTEM 权限锁定保护".to_string()),
+            false,
+        );
+    }
+
     if category == StartupCategory::Service {
         if is_verified_microsoft {
             return (
@@ -171,6 +206,36 @@ pub fn assess_risk(
     } else {
         (RiskLevel::Safe, None, true)
     }
+}
+
+/// Identifies consumer-facing Microsoft apps (Copilot, OneDrive, Teams, Edge, PowerToys, etc.)
+/// so they are NOT hidden by the "Hide system Microsoft components" noise filter.
+pub fn is_consumer_microsoft_app(name: &str, entry_location: &str, image_path: &str) -> bool {
+    let hay = format!(
+        "{} {} {}",
+        name.to_ascii_lowercase(),
+        entry_location.to_ascii_lowercase(),
+        image_path.to_ascii_lowercase()
+    );
+    const CONSUMER_KEYWORDS: &[&str] = &[
+        "copilot",
+        "microsoftofficehub",
+        "onedrive",
+        "teams",
+        "powertoys",
+        "yourphone",
+        "phonelink",
+        "xbox",
+        "skype",
+        "msedge",
+        "edgeautolaunch",
+        "widgets",
+        "clipchamp",
+        "todo",
+        "whiteboard",
+        "onenote",
+    ];
+    CONSUMER_KEYWORDS.iter().any(|k| hay.contains(k))
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
@@ -402,6 +467,7 @@ pub struct StartupItem {
     pub publisher: String,
     pub signer: String,
     pub is_verified_microsoft: bool,
+    pub is_system_microsoft: bool,
     pub file_missing: bool,
     pub image_path: String,
     pub launch_string: String,
@@ -432,11 +498,28 @@ impl StartupItem {
     }
 }
 
+/// Live Windows taskbar notification tray application correlated with startup entries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrayAppItem {
+    pub id: String,
+    pub display_name: String,
+    pub tooltip: String,
+    pub process_name: String,
+    pub exe_path: String,
+    pub pids: Vec<u32>,
+    pub is_pinned: bool,
+    pub icon_base64: Option<String>,
+    pub matched_startup_ids: Vec<String>,
+    pub can_terminate: bool,
+}
+
 /// Response payload returned by `scan_startup_items`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanSummary {
     pub items: Vec<StartupItem>,
+    pub tray_apps: Vec<TrayAppItem>,
     pub elapsed_ms: u64,
     pub scan_mode: ScanMode,
     pub total_count: usize,
@@ -655,5 +738,18 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    fn assess_risk_protects_windows_update_orchestrator_tasks() {
+        let (risk, reason, can_disable) = assess_risk(
+            StartupCategory::ScheduledTask,
+            "Task Scheduler",
+            r"\Microsoft\Windows\UpdateOrchestrator\USO_UxBroker",
+            false,
+        );
+        assert_eq!(risk, RiskLevel::SystemProtected);
+        assert!(!can_disable);
+        assert!(reason.is_some());
     }
 }

@@ -33,6 +33,7 @@ export interface StartupItem {
   publisher: string;
   signer: string;
   isVerifiedMicrosoft: boolean;
+  isSystemMicrosoft: boolean;
   fileMissing: boolean;
   imagePath: string;
   launchString: string;
@@ -46,8 +47,22 @@ export interface StartupItem {
   tags: string[];
 }
 
+export interface TrayAppItem {
+  id: string;
+  displayName: string;
+  tooltip: string;
+  processName: string;
+  exePath: string;
+  pids: number[];
+  isPinned: boolean;
+  iconBase64: string | null;
+  matchedStartupIds: string[];
+  canTerminate: boolean;
+}
+
 export interface ScanSummary {
   items: StartupItem[];
+  trayApps: TrayAppItem[];
   elapsedMs: number;
   scanMode: ScanMode;
   totalCount: number;
